@@ -21,11 +21,14 @@ except Exception:
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 EXT_DIR = os.path.join(BASE_DIR, "chess_extension")
+CHESSLY_DIR = os.path.join(BASE_DIR, "Chessly")
 BRIDGE_PORT = 8765
 DEFAULT_PRESET_NAME = "🧠 Tactical / Advanced (2000 Elo • 3.0s)"
 DEFAULT_MAX_TIME_SECONDS = 3.0
 ENGINE_HASH_MB = 256
 ENGINE_THREADS = 2
+CHESSLY_AUTO_LABEL = "⭐ All Chessly (Auto)"
+LOAD_CUSTOM_BOOK_LABEL = "📂 Load Book (.json / .bin)..."
 
 # Predefined Elo + Time + Depth Cap presets (clean alpha-beta evaluation without random eval_blur)
 ANALYSIS_PRESETS = {
@@ -709,13 +712,14 @@ class DarkAutoScrollbar(tk.Canvas):
 class ChessScreenApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Chess.com HTML Live Tracker + Rodent IV")
-        self.root.geometry("1080x855")
-        self.root.minsize(940, 775)
+        self.root.title("Chess.com HTML Live Tracker + Chessly + Rodent IV")
+        self.root.geometry("1100x885")
+        self.root.minsize(940, 790)
         self.root.resizable(True, True)
         self.root.configure(bg="#000000")
 
         ensure_browser_extension_files()
+        os.makedirs(CHESSLY_DIR, exist_ok=True)
 
         self.board = chess.Board()
         self.flipped = False
@@ -725,16 +729,16 @@ class ChessScreenApp:
 
         # Real match history tracking
         self.known_san_sequence = []
-        self.match_moves = []          # Full list of real chess.Move objects in the match
-        self.last_html_ply = 0         # Ply currently active on Chess.com
+        self.match_moves = []
+        self.last_html_ply = 0
         self.last_html_board_fen = self.board.board_fen()
-        self.view_ply = 0              # Ply currently viewed in this app
+        self.view_ply = 0
         self.manual_history_nav = False
 
         # Sandbox ("Try Move") state
         self.sandbox_mode = False
-        self.sandbox_base_ply = 0      # Real match ply from which sandbox branched off
-        self.sandbox_moves = []        # Hypothetical moves made on top of sandbox_base_ply
+        self.sandbox_base_ply = 0
+        self.sandbox_moves = []
         self.selected_square = None
         self.legal_targets_for_selected = set()
 
@@ -768,17 +772,24 @@ class ChessScreenApp:
         self._last_applied_pers = None
         self._last_applied_elo = None
 
-        # Opening Book state (.bin Polyglot - defaults to main/rodent.bin)
+        # Opening Book state (Chessly JSON default + Polyglot .bin fallback)
         self.book_var = tk.StringVar(value="")
         self.book_map = {"Off (Engine Only)": None}
+        self.chessly_courses = {}       # norm_path -> parsed course dict
+        self.custom_book_paths = []     # manually loaded .json or .bin paths
         self._last_applied_book = None
-        self.eco_seq_index = {}        # tuple(uci_moves) -> (eco, name)
-        self.eco_fen_index = {}        # board_fen -> (eco, name)
+        self.eco_seq_index = {}
+        self.eco_fen_index = {}
         self.current_opening_code = ""
         self.current_opening_name = "Starting Position"
-        self.current_book_moves = []   # list of (chess.Move, san, weight, pct)
+        self.current_book_moves = []        # list of (chess.Move, san, weight, pct)
+        self.current_chessly_comments = []  # list of comment dicts for current position
+        self.current_chessly_meta = ""
+        self.current_chessly_arrows = {"threats": [], "opportunities": []}
+        self.current_chessly_highlights = {"threats": [], "opportunities": []}
+        self.current_chessly_source = None  # matched course dict
 
-        # Presets + Separate toggles for Evaluation, Book Moves, and Top 3 Engine Moves
+        # Presets + Separate toggles for Evaluation, Book Moves (ON by default for Chessly), and Top 3 Engine Moves
         default_cfg = ANALYSIS_PRESETS[DEFAULT_PRESET_NAME]
         self.preset_var = tk.StringVar(value=DEFAULT_PRESET_NAME)
         self.time_var = tk.DoubleVar(value=default_cfg["time"])
@@ -786,7 +797,7 @@ class ChessScreenApp:
         self._applying_preset = False
 
         self.show_eval_var = tk.BooleanVar(value=False)
-        self.show_book_var = tk.BooleanVar(value=False)
+        self.show_book_var = tk.BooleanVar(value=True)
         self.show_top3_var = tk.BooleanVar(value=False)
 
         self.board_size = 540
@@ -831,7 +842,7 @@ class ChessScreenApp:
         self.top3_lines = []
         self.top3_meta_cached = ""
 
-    # ================= ECO OPENING BANNER & POLYGLOT BOOK READER =================
+    # ================= ECO OPENING BANNER =================
     def _build_eco_database(self):
         """Builds fast sequence & transposition lookup tables for the Chess.com-style ECO banner."""
         seq_idx = {}
@@ -905,6 +916,113 @@ class ChessScreenApp:
             return best_eco, best_name
         return "", "Unclassified Opening"
 
+    # ================= CHESSLY JSON LOADER & PARSER =================
+    @staticmethod
+    def _fen_key_4(fen_str):
+        parts = (fen_str or "").strip().split()
+        if len(parts) >= 4:
+            return " ".join(parts[:4])
+        return (fen_str or "").strip()
+
+    @staticmethod
+    def _fen_key_3(fen_str):
+        parts = (fen_str or "").strip().split()
+        if len(parts) >= 3:
+            return " ".join(parts[:3])
+        return (fen_str or "").strip()
+
+    @staticmethod
+    def _normalize_chessly_color(raw_color):
+        c = str(raw_color or "").strip().lower()
+        if c in ("w", "white"):
+            return chess.WHITE
+        if c in ("b", "black"):
+            return chess.BLACK
+        return None
+
+    @staticmethod
+    def _color_badge(color_val):
+        if color_val == chess.WHITE:
+            return "W"
+        if color_val == chess.BLACK:
+            return "B"
+        return "?"
+
+    def _load_chessly_file(self, filepath):
+        """Loads and indexes a single Chessly exported .json opening course."""
+        try:
+            with open(filepath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return None
+
+        if not isinstance(data, dict) or not isinstance(data.get("positions"), dict):
+            return None
+
+        course_name = str(
+            data.get("courseName")
+            or os.path.splitext(os.path.basename(filepath))[0].replace("_", " ").title()
+        ).strip()
+        color_val = self._normalize_chessly_color(data.get("color"))
+        color_tag = self._color_badge(color_val)
+        raw_positions = data["positions"]
+
+        relaxed_positions = {}
+        relaxed_positions_3 = {}
+        for fen_key, entry in raw_positions.items():
+            fk4 = self._fen_key_4(fen_key)
+            if fk4 not in relaxed_positions:
+                relaxed_positions[fk4] = entry
+            fk3 = self._fen_key_3(fen_key)
+            if fk3 not in relaxed_positions_3:
+                relaxed_positions_3[fk3] = entry
+
+        return {
+            "kind": "chessly",
+            "path": os.path.abspath(filepath),
+            "filename": os.path.basename(filepath),
+            "courseName": course_name,
+            "color": color_val,
+            "colorTag": color_tag,
+            "label": f"♟ [{color_tag}] {course_name}",
+            "positions": raw_positions,
+            "relaxed_positions": relaxed_positions,
+            "relaxed_positions_3": relaxed_positions_3,
+            "stats": data.get("stats") or {},
+        }
+
+    def _find_chessly_files(self):
+        """Finds all Chessly .json files inside Chessly/ (and manually added custom paths)."""
+        found = []
+        seen = set()
+
+        search_dirs = [CHESSLY_DIR, os.path.join(BASE_DIR, "chessly")]
+        for root_dir in search_dirs:
+            if not os.path.isdir(root_dir):
+                continue
+            for dirpath, _dirnames, filenames in os.walk(root_dir):
+                rel_depth = os.path.relpath(dirpath, root_dir).count(os.sep)
+                if rel_depth > 2:
+                    continue
+                for fname in sorted(filenames):
+                    if not fname.lower().endswith(".json"):
+                        continue
+                    full_p = os.path.abspath(os.path.join(dirpath, fname))
+                    norm_p = os.path.normcase(full_p)
+                    if norm_p in seen:
+                        continue
+                    seen.add(norm_p)
+                    found.append(full_p)
+
+        for custom_p in self.custom_book_paths:
+            if custom_p.lower().endswith(".json") and os.path.isfile(custom_p):
+                norm_p = os.path.normcase(os.path.abspath(custom_p))
+                if norm_p not in seen:
+                    seen.add(norm_p)
+                    found.append(os.path.abspath(custom_p))
+
+        return found
+
     def _find_book_files(self, engine_dir=None):
         """Finds all Polyglot .bin opening books in Rodent_IV/books, Rodent_IV, and BASE_DIR."""
         found = []
@@ -945,6 +1063,14 @@ class ChessScreenApp:
                         label = fname
                     found.append((label, full_p))
 
+        for custom_p in self.custom_book_paths:
+            if custom_p.lower().endswith(".bin") and os.path.isfile(custom_p):
+                full_p = os.path.abspath(custom_p)
+                norm_p = os.path.normcase(full_p)
+                if norm_p not in seen_paths:
+                    seen_paths.add(norm_p)
+                    found.append((os.path.basename(full_p), full_p))
+
         found.sort(
             key=lambda item: (
                 0 if item[0].lower() == "main/rodent.bin" else (
@@ -955,134 +1081,356 @@ class ChessScreenApp:
         )
         return found
 
-    def _refresh_book_list(self, engine_dir=None):
-        current_choice = self.book_var.get()
-        custom_entries = {
-            k: v for k, v in self.book_map.items()
-            if k not in ("Off (Engine Only)", "📂 Load Custom .bin...")
-            and v and os.path.isfile(v)
-        }
+    def _refresh_book_list(self, engine_dir=None, keep_selection=True):
+        """Scans Chessly/ (.json) first (default), then Polyglot .bin books."""
+        current_choice = self.book_var.get() if keep_selection else ""
 
-        new_map = {"Off (Engine Only)": None}
+        new_chessly = {}
+        loaded_courses = []
+        for fpath in self._find_chessly_files():
+            course = self._load_chessly_file(fpath)
+            if course:
+                norm_p = os.path.normcase(fpath)
+                new_chessly[norm_p] = course
+                loaded_courses.append(course)
 
-        for label, full_p in self._find_book_files(engine_dir):
-            disp = label
+        loaded_courses.sort(
+            key=lambda c: (0 if c["color"] == chess.WHITE else (1 if c["color"] == chess.BLACK else 2), c["courseName"].lower())
+        )
+        self.chessly_courses = new_chessly
+
+        new_map = {}
+        chessly_labels = []
+
+        if len(loaded_courses) >= 2:
+            new_map[CHESSLY_AUTO_LABEL] = {"kind": "chessly_auto"}
+
+        for course in loaded_courses:
+            disp = course["label"]
             counter = 2
             while disp in new_map:
-                disp = f"{label} ({counter})"
+                disp = f"{course['label']} ({counter})"
                 counter += 1
-            new_map[disp] = full_p
+            new_map[disp] = {"kind": "chessly", "course": course}
+            chessly_labels.append(disp)
 
-        for k, v in custom_entries.items():
-            if v not in new_map.values():
-                new_map[k] = v
+        bin_labels = []
+        for label, full_p in self._find_book_files(engine_dir):
+            disp = f"📦 {label}"
+            counter = 2
+            while disp in new_map:
+                disp = f"📦 {label} ({counter})"
+                counter += 1
+            new_map[disp] = {"kind": "polyglot", "path": full_p}
+            bin_labels.append(disp)
 
-        new_map["📂 Load Custom .bin..."] = "__LOAD_CUSTOM__"
+        new_map["Off (Engine Only)"] = None
+        new_map[LOAD_CUSTOM_BOOK_LABEL] = {"kind": "load_custom"}
+
         self.book_map = new_map
         self.book_combo["values"] = list(new_map.keys())
 
-        real_bins = [
-            k for k, v in new_map.items()
-            if v and v != "__LOAD_CUSTOM__"
-        ]
-
-        if current_choice and current_choice in new_map and current_choice != "📂 Load Custom .bin...":
+        if current_choice and current_choice in new_map and current_choice != LOAD_CUSTOM_BOOK_LABEL:
             self.book_var.set(current_choice)
-        elif real_bins:
+        elif len(loaded_courses) >= 2:
+            self.book_var.set(CHESSLY_AUTO_LABEL)
+        elif chessly_labels:
+            self.book_var.set(chessly_labels[0])
+        elif bin_labels:
             preferred = (
-                next((k for k in real_bins if k.lower() == "main/rodent.bin"), None)
-                or next((k for k in real_bins if k.lower().startswith("main/") and "rodent" in k.lower()), None)
-                or next((k for k in real_bins if k.lower().startswith("main/")), None)
-                or next((k for k in real_bins if "rodent" in k.lower() and "guide" not in k.lower()), None)
-                or next((k for k in real_bins if "guide" not in k.lower()), None)
-                or real_bins[0]
+                next((k for k in bin_labels if "main/rodent.bin" in k.lower()), None)
+                or next((k for k in bin_labels if "main/" in k.lower()), None)
+                or bin_labels[0]
             )
             self.book_var.set(preferred)
         else:
             self.book_var.set("Off (Engine Only)")
 
-        bin_count = len(real_bins)
-        if bin_count > 0:
-            self.book_count_lbl.config(text=f"({bin_count})", fg="#00ff66")
+        c_count = len(loaded_courses)
+        b_count = len(bin_labels)
+        if c_count > 0:
+            self.book_count_lbl.config(text=f"({c_count}C)", fg="#10b981")
+        elif b_count > 0:
+            self.book_count_lbl.config(text=f"({b_count})", fg="#38bdf8")
         else:
             self.book_count_lbl.config(text="(0)", fg="#ff5555")
 
-    def _select_custom_book_dialog(self):
-        initial_dir = os.path.join(self.engine_dir, "books", "main")
-        if not os.path.isdir(initial_dir):
-            initial_dir = os.path.join(self.engine_dir, "books")
-        if not os.path.isdir(initial_dir):
-            initial_dir = self.engine_dir if os.path.isdir(self.engine_dir) else BASE_DIR
+    def _rescan_all_books(self):
+        """Rescans Chessly/ and books/ so newly dropped JSON/BIN files load without restarting."""
+        self._refresh_book_list(self.engine_dir, keep_selection=True)
+        self._last_applied_book = None
+        self._sync_book_and_engine_state(run_engine=True)
 
+    def _select_custom_book_dialog(self):
+        initial_dir = CHESSLY_DIR if os.path.isdir(CHESSLY_DIR) else BASE_DIR
         path = filedialog.askopenfilename(
             initialdir=initial_dir,
-            title="Select Polyglot Opening Book (.bin)",
-            filetypes=[("Polyglot Opening Books", "*.bin"), ("All Files", "*.*")]
+            title="Select Chessly Course (.json) or Polyglot Book (.bin)",
+            filetypes=[
+                ("Opening Books (Chessly / Polyglot)", "*.json *.bin"),
+                ("Chessly Course JSON", "*.json"),
+                ("Polyglot Opening Books", "*.bin"),
+                ("All Files", "*.*"),
+            ]
         )
         if path and os.path.isfile(path):
             full_p = os.path.abspath(path)
-            label = os.path.basename(full_p)
-            existing_key = next((k for k, v in self.book_map.items() if v == full_p), None)
-            if existing_key:
-                self.book_var.set(existing_key)
-            else:
-                rebuilt = {}
-                for k, v in self.book_map.items():
-                    if v == "__LOAD_CUSTOM__":
-                        rebuilt[label] = full_p
-                    rebuilt[k] = v
-                self.book_map = rebuilt
-                self.book_combo["values"] = list(rebuilt.keys())
-                self.book_var.set(label)
+            if full_p not in self.custom_book_paths:
+                self.custom_book_paths.append(full_p)
+            self._refresh_book_list(self.engine_dir, keep_selection=False)
+
+            norm_p = os.path.normcase(full_p)
+            matched_key = None
+            for k, val in self.book_map.items():
+                if not isinstance(val, dict):
+                    continue
+                if val.get("kind") == "chessly" and os.path.normcase(val["course"]["path"]) == norm_p:
+                    matched_key = k
+                    break
+                if val.get("kind") == "polyglot" and os.path.normcase(val["path"]) == norm_p:
+                    matched_key = k
+                    break
+            if matched_key:
+                self.book_var.set(matched_key)
             self._on_book_changed()
         else:
-            if self.book_var.get() == "📂 Load Custom .bin...":
-                real_bins = [k for k, v in self.book_map.items() if v and v != "__LOAD_CUSTOM__"]
-                self.book_var.set(real_bins[0] if real_bins else "Off (Engine Only)")
+            if self.book_var.get() == LOAD_CUSTOM_BOOK_LABEL:
+                self._refresh_book_list(self.engine_dir, keep_selection=False)
 
     def _on_book_changed(self, _event=None):
         selected = self.book_var.get()
-        if selected == "📂 Load Custom .bin...":
+        if selected == LOAD_CUSTOM_BOOK_LABEL:
             self._select_custom_book_dialog()
             return
 
         self._last_applied_book = None
         self._sync_book_and_engine_state(run_engine=True)
 
+    def _get_active_chessly_courses_for_board(self, board_obj):
+        selected_label = self.book_var.get()
+        spec = self.book_map.get(selected_label)
+        if not isinstance(spec, dict):
+            return []
+
+        kind = spec.get("kind")
+        if kind == "chessly":
+            return [spec["course"]]
+
+        if kind == "chessly_auto":
+            courses = list(self.chessly_courses.values())
+            preferred_color = chess.BLACK if self.flipped else chess.WHITE
+            courses.sort(
+                key=lambda c: (
+                    0 if c["color"] == preferred_color else (1 if c["color"] == board_obj.turn else 2),
+                    c["courseName"].lower()
+                )
+            )
+            return courses
+
+        return []
+
+    def _lookup_chessly_entry(self, board_obj, course):
+        exact_fen = board_obj.fen()
+        entry = course["positions"].get(exact_fen)
+        if entry is None:
+            entry = course["relaxed_positions"].get(self._fen_key_4(exact_fen))
+        if entry is None:
+            entry = course.get("relaxed_positions_3", {}).get(self._fen_key_3(exact_fen))
+        return entry
+
+    def _extract_nonempty_comments(self, raw_comments):
+        cleaned = []
+        for c_item in (raw_comments or []):
+            if isinstance(c_item, str):
+                if c_item.strip():
+                    cleaned.append(c_item.strip())
+            elif isinstance(c_item, dict):
+                if str(c_item.get("text", "")).strip():
+                    cleaned.append(c_item)
+        return cleaned
+
+    def _find_latest_chessly_comments(self, board_obj):
+        """
+        Walks backwards along board_obj.move_stack to find the most recent position
+        with a non-empty Chessly comment, so messages don't vanish right after playing.
+        Returns (comments_list, header_str, from_move_label).
+        """
+        courses = self._get_active_chessly_courses_for_board(board_obj)
+        if not courses:
+            return [], "", None
+
+        temp_board = board_obj.copy(stack=True)
+        # First step checks current board; subsequent steps check previous plies
+        last_move_label = None
+        while True:
+            for course in courses:
+                entry = self._lookup_chessly_entry(temp_board, course)
+                if not entry:
+                    continue
+                valid_comments = self._extract_nonempty_comments(entry.get("comments"))
+                if valid_comments:
+                    header_parts = []
+                    first_c = valid_comments[0]
+                    if isinstance(first_c, dict):
+                        if first_c.get("chapterName"):
+                            header_parts.append(str(first_c["chapterName"]))
+                        if first_c.get("studyName"):
+                            header_parts.append(str(first_c["studyName"]))
+                    return valid_comments, " • ".join(header_parts), last_move_label
+
+            if not temp_board.move_stack:
+                break
+            popped_mv = temp_board.pop()
+            move_num = temp_board.fullmove_number
+            prefix = f"{move_num}." if temp_board.turn == chess.WHITE else f"{move_num}..."
+            try:
+                last_move_label = f"{prefix} {temp_board.san(popped_mv)}"
+            except Exception:
+                last_move_label = f"{prefix} {popped_mv.uci()}"
+
+        return [], "", None
+
+    def _parse_chessly_data_for_board(self, board_obj):
+        """
+        Returns dict with Chessly moves, comments, arrows, highlights, and source course
+        for the current position, or None if not found in selected Chessly course(s).
+        """
+        courses = self._get_active_chessly_courses_for_board(board_obj)
+        if not courses:
+            return None
+
+        best_match = None
+        for course in courses:
+            entry = self._lookup_chessly_entry(board_obj, course)
+            if not entry:
+                continue
+            raw_moves = entry.get("moves") or []
+            raw_comments = entry.get("comments") or []
+            if not raw_moves and not raw_comments:
+                continue
+
+            parsed_moves = []
+            seen_uci = set()
+            for m_item in raw_moves:
+                if not isinstance(m_item, dict):
+                    continue
+                raw_san = str(m_item.get("san", "")).strip()
+                if not raw_san:
+                    continue
+                clean_san = self._clean_san(raw_san)
+                try:
+                    mv = board_obj.parse_san(clean_san)
+                except Exception:
+                    continue
+                if mv.uci() in seen_uci:
+                    continue
+                seen_uci.add(mv.uci())
+                sources = m_item.get("sources") or []
+                weight = max(1, len(sources))
+                canonical_san = board_obj.san(mv)
+                parsed_moves.append((mv, canonical_san, weight, sources))
+
+            parsed_moves.sort(key=lambda item: item[2], reverse=True)
+            total_w = max(1, sum(item[2] for item in parsed_moves))
+            book_moves = [
+                (mv, san, w, (w / total_w) * 100.0)
+                for mv, san, w, _srcs in parsed_moves
+            ]
+
+            merged_arrows = {"threats": [], "opportunities": []}
+            merged_highlights = {"threats": [], "opportunities": []}
+            for c_item in raw_comments:
+                if not isinstance(c_item, dict):
+                    continue
+                arr = c_item.get("arrows") or {}
+                for k in ("threats", "opportunities"):
+                    for a_str in (arr.get(k) or []):
+                        if isinstance(a_str, str) and a_str not in merged_arrows[k]:
+                            merged_arrows[k].append(a_str)
+                hl = c_item.get("highlights") or {}
+                for k in ("threats", "opportunities"):
+                    for sq_str in (hl.get(k) or []):
+                        if isinstance(sq_str, str) and sq_str not in merged_highlights[k]:
+                            merged_highlights[k].append(sq_str)
+
+            header_parts = []
+            if raw_comments and isinstance(raw_comments[0], dict):
+                ch_n = raw_comments[0].get("chapterName")
+                st_n = raw_comments[0].get("studyName")
+                if ch_n:
+                    header_parts.append(str(ch_n))
+                if st_n:
+                    header_parts.append(str(st_n))
+            elif parsed_moves and parsed_moves[0][3]:
+                src0 = parsed_moves[0][3][0]
+                ch_n = src0.get("chapterName")
+                st_n = src0.get("studyName")
+                if ch_n:
+                    header_parts.append(str(ch_n))
+                if st_n:
+                    header_parts.append(str(st_n))
+
+            candidate = {
+                "course": course,
+                "book_moves": book_moves,
+                "moves_with_sources": parsed_moves,
+                "comments": raw_comments,
+                "arrows": merged_arrows,
+                "highlights": merged_highlights,
+                "header": " • ".join(header_parts),
+            }
+
+            if best_match is None:
+                best_match = candidate
+
+            if book_moves or raw_comments:
+                return candidate
+
+        return best_match
+
     def _get_book_moves_for_board(self, board_obj):
         selected_label = self.book_var.get()
-        book_target = self.book_map.get(selected_label)
-        if not book_target or book_target == "__LOAD_CUSTOM__":
+        spec = self.book_map.get(selected_label)
+        if not isinstance(spec, dict):
             return []
 
-        if not HAS_POLYGLOT or not os.path.isfile(book_target):
-            return []
+        kind = spec.get("kind")
+        if kind in ("chessly", "chessly_auto"):
+            res = self._parse_chessly_data_for_board(board_obj)
+            return res["book_moves"] if res else []
 
-        raw_entries = []
-        try:
-            with chess.polyglot.open_reader(book_target) as reader:
-                for entry in reader.find_all(board_obj, minimum_weight=1):
-                    mv = entry.move
-                    if mv in board_obj.legal_moves:
-                        raw_entries.append((mv, max(1, int(entry.weight))))
-        except Exception:
-            return []
+        if kind == "polyglot":
+            book_target = spec.get("path")
+            if not book_target or not HAS_POLYGLOT or not os.path.isfile(book_target):
+                return []
 
-        if not raw_entries:
-            return []
+            raw_entries = []
+            try:
+                with chess.polyglot.open_reader(book_target) as reader:
+                    for entry in reader.find_all(board_obj, minimum_weight=1):
+                        mv = entry.move
+                        if mv in board_obj.legal_moves:
+                            raw_entries.append((mv, max(1, int(entry.weight))))
+            except Exception:
+                return []
 
-        merged = {}
-        for mv, w in raw_entries:
-            merged[mv] = merged.get(mv, 0) + w
+            if not raw_entries:
+                return []
 
-        sorted_items = sorted(merged.items(), key=lambda kv: kv[1], reverse=True)
-        total_w = max(1, sum(w for _, w in sorted_items))
+            merged = {}
+            for mv, w in raw_entries:
+                merged[mv] = merged.get(mv, 0) + w
 
-        results = []
-        for mv, w in sorted_items:
-            pct = (w / total_w) * 100.0
-            results.append((mv, board_obj.san(mv), w, pct))
-        return results
+            sorted_items = sorted(merged.items(), key=lambda kv: kv[1], reverse=True)
+            total_w = max(1, sum(w for _, w in sorted_items))
+
+            results = []
+            for mv, w in sorted_items:
+                pct = (w / total_w) * 100.0
+                results.append((mv, board_obj.san(mv), w, pct))
+            return results
+
+        return []
 
     def _execute_test_move(self, move):
         if move not in self.board.legal_moves:
@@ -1140,8 +1488,57 @@ class ChessScreenApp:
         self.book_text.config(state="disabled")
         self.root.after_idle(lambda: self.book_scroll.set(*self.book_text.yview()))
 
+    def _set_book_comment_message(self, header_txt, comments_list, from_move=None):
+        if from_move:
+            display_hdr = f"💬 [Păstrat înainte de {from_move}]"
+            if header_txt:
+                display_hdr += f" • {header_txt.lstrip('💬 ').strip()}"
+            self.book_comment_header_lbl.config(text=display_hdr, fg="#fbbf24")
+        else:
+            self.book_comment_header_lbl.config(text=header_txt, fg="#6ee7b7")
+
+        self.book_comment_text.config(state="normal")
+        self.book_comment_text.delete("1.0", tk.END)
+
+        if not comments_list:
+            self.book_comment_text.insert(tk.END, "Niciun mesaj/comentariu pentru această poziție.", "muted")
+        else:
+            written = 0
+            for item in comments_list:
+                if isinstance(item, str):
+                    txt = item.strip()
+                    sub_hdr = ""
+                elif isinstance(item, dict):
+                    txt = str(item.get("text", "")).strip()
+                    parts = []
+                    if len(comments_list) > 1:
+                        if item.get("chapterName"):
+                            parts.append(str(item["chapterName"]))
+                        if item.get("studyName"):
+                            parts.append(str(item["studyName"]))
+                    sub_hdr = " • ".join(parts)
+                else:
+                    continue
+
+                if not txt:
+                    continue
+
+                if written > 0:
+                    self.book_comment_text.insert(tk.END, "\n\n")
+                if sub_hdr:
+                    self.book_comment_text.insert(tk.END, f"[{sub_hdr}]\n", "comment_hdr")
+                self.book_comment_text.insert(tk.END, txt, "comment_body")
+                written += 1
+
+            if written == 0:
+                self.book_comment_text.insert(tk.END, "Niciun mesaj/comentariu pentru această poziție.", "muted")
+
+        self.book_comment_text.yview_moveto(0.0)
+        self.book_comment_text.config(state="disabled")
+        self.root.after_idle(lambda: self.book_comment_scroll.set(*self.book_comment_text.yview()))
+
     def _render_book_moves_list(self, book_moves):
-        visible_rows = max(2, min(len(book_moves), 9))
+        visible_rows = max(2, min(len(book_moves), 5))
         self.book_text.config(state="normal", height=visible_rows)
         self._clear_book_preview_canvases()
         self.book_text.delete("1.0", tk.END)
@@ -1217,18 +1614,43 @@ class ChessScreenApp:
         self.current_opening_name = name
 
         book_selected = self.book_var.get()
+        spec = self.book_map.get(book_selected)
         want_book = self.show_book_var.get()
         want_top3 = self.show_top3_var.get()
         want_eval = self.show_eval_var.get()
 
-        if want_book and book_selected != "Off (Engine Only)":
-            book_moves = self._get_book_moves_for_board(self.board)
-        else:
-            book_moves = []
+        book_moves = []
+        chessly_res = None
+        is_chessly_mode = isinstance(spec, dict) and spec.get("kind") in ("chessly", "chessly_auto")
+
+        self.current_chessly_comments = []
+        self.current_chessly_meta = ""
+        self.current_chessly_arrows = {"threats": [], "opportunities": []}
+        self.current_chessly_highlights = {"threats": [], "opportunities": []}
+        self.current_chessly_source = None
+
+        if want_book and spec is not None:
+            if is_chessly_mode:
+                chessly_res = self._parse_chessly_data_for_board(self.board)
+                if chessly_res:
+                    book_moves = chessly_res["book_moves"]
+                    self.current_chessly_comments = chessly_res["comments"]
+                    self.current_chessly_meta = chessly_res["header"]
+                    self.current_chessly_arrows = chessly_res["arrows"]
+                    self.current_chessly_highlights = chessly_res["highlights"]
+                    self.current_chessly_source = chessly_res["course"]
+            else:
+                book_moves = self._get_book_moves_for_board(self.board)
 
         self.current_book_moves = book_moves
 
-        if eco:
+        if self.current_chessly_source:
+            c_info = self.current_chessly_source
+            banner_txt = f"♟ [{c_info['colorTag']}] {c_info['courseName']}"
+            if self.current_chessly_meta:
+                banner_txt += f" • {self.current_chessly_meta}"
+            banner_fg = "#10b981"
+        elif eco:
             banner_txt = f"📖 {eco} • {name}"
             banner_fg = "#f8fafc"
         else:
@@ -1236,27 +1658,67 @@ class ChessScreenApp:
             banner_fg = "#cbd5e1"
 
         if want_book and book_moves:
-            banner_txt += f"   [{len(book_moves)} book moves]"
+            banner_txt += f"   [{len(book_moves)} mutări]"
         self.opening_title_lbl.config(text=banner_txt, fg=banner_fg)
 
         if not want_book:
             self.book_meta_lbl.config(text=f"Book: {book_selected} | Disabled", fg="#6b7280")
-            self._set_book_message("Check 'Book Moves + All Book Arrows' to show all book moves.", "info_text")
+            self._set_book_message("Check 'Book Moves + Chessly Message' to show moves & messages.", "info_text")
+            self._set_book_comment_message("💬 MESSAGE:", [])
         elif book_selected == "Off (Engine Only)":
             self.book_meta_lbl.config(text="Book: Off (Engine Only)", fg="#fbbf24")
-            self._set_book_message("Select a .bin opening book above (e.g. main/rodent.bin).", "warn_text")
+            self._set_book_message("Select a Chessly course (.json) or .bin book above.", "warn_text")
+            self._set_book_comment_message("💬 MESSAGE:", [])
+        elif is_chessly_mode and chessly_res:
+            c_info = chessly_res["course"]
+            if book_moves:
+                top_san = book_moves[0][1]
+                self.book_meta_lbl.config(
+                    text=f"✓ {c_info['courseName']} [{c_info['colorTag']}] | Joacă: {top_san} ({len(book_moves)} var.)",
+                    fg="#10b981"
+                )
+                self._render_book_moves_list(book_moves)
+            else:
+                self.book_meta_lbl.config(
+                    text=f"✓ {c_info['courseName']} [{c_info['colorTag']}] | Final de linie",
+                    fg="#38bdf8"
+                )
+                self._set_book_message("Nu mai există mutări salvate din această poziție.", "info_text")
+
+            # Keep previous Chessly comment if current position has none
+            cur_comments = self._extract_nonempty_comments(self.current_chessly_comments)
+            if cur_comments:
+                msg_hdr = f"💬 {self.current_chessly_meta}" if self.current_chessly_meta else "💬 CHESSLY MESSAGE:"
+                self._set_book_comment_message(msg_hdr, cur_comments, from_move=None)
+            else:
+                prev_comments, prev_hdr, from_mv = self._find_latest_chessly_comments(self.board)
+                if prev_comments:
+                    self._set_book_comment_message(prev_hdr, prev_comments, from_move=from_mv)
+                else:
+                    msg_hdr = f"💬 {self.current_chessly_meta}" if self.current_chessly_meta else "💬 CHESSLY MESSAGE:"
+                    self._set_book_comment_message(msg_hdr, [], from_move=None)
         elif book_moves:
             self.book_meta_lbl.config(
                 text=f"✓ {book_selected} | {len(book_moves)} book move(s) (click to test)",
                 fg="#10b981"
             )
             self._render_book_moves_list(book_moves)
+            self._set_book_comment_message("💬 MESSAGE (doar pentru cursuri Chessly):", [])
         else:
             self.book_meta_lbl.config(
-                text=f"Out of book [{book_selected}] | 0 book moves",
+                text=f"Out of book [{book_selected}] | 0 moves",
                 fg="#9ca3af"
             )
-            self._set_book_message("Out of book — no theory moves left for this position.", "info_text")
+            if is_chessly_mode:
+                self._set_book_message("Out of Chessly course — nu există această poziție în fișierul ales.", "info_text")
+                prev_comments, prev_hdr, from_mv = self._find_latest_chessly_comments(self.board)
+                if prev_comments:
+                    self._set_book_comment_message(prev_hdr, prev_comments, from_move=from_mv)
+                else:
+                    self._set_book_comment_message("💬 CHESSLY MESSAGE:", [])
+            else:
+                self._set_book_message("Out of book — no theory moves left for this position.", "info_text")
+                self._set_book_comment_message("💬 MESSAGE:", [])
 
         book_blocks_top3 = (want_book and len(book_moves) > 0)
 
@@ -1317,7 +1779,6 @@ class ChessScreenApp:
                     )
                     self._set_top3_message("Checking played move first, then calculating Top 3...", "warn_text")
                 elif self.engine is not None:
-                    # Engine is ready and no analysis is running yet -> start Top 3 immediately
                     run_engine = True
                 else:
                     self.top3_meta_lbl.config(
@@ -1559,11 +2020,6 @@ class ChessScreenApp:
         self._sync_book_and_engine_state(run_engine=True)
 
     def _get_rank_profile(self, elo=None):
-        """
-        Maps Elo & Time presets into clean search time + depth budgets.
-        Always keeps UCI_LimitStrength=False during analysis so Rodent IV never
-        corrupts Top 3 move rankings with random eval_blur noise.
-        """
         if elo is None:
             elo = int(self.elo_var.get())
 
@@ -1748,7 +2204,6 @@ class ChessScreenApp:
         return rights
 
     def _find_1_or_2_ply_continuation(self, base_board, target_board_fen):
-        """Finds exact 1-ply or 2-ply legal move sequence from base_board to target_board_fen."""
         if base_board is None:
             return None
 
@@ -1804,7 +2259,6 @@ class ChessScreenApp:
 
         states, valid_sans = self._build_sequence_states(incoming_sans)
 
-        # Reset known sequence only if a genuinely new game started at move 0
         if target_board_fen == chess.STARTING_BOARD_FEN and len(valid_sans) == 0:
             self.known_san_sequence = []
         elif (
@@ -1850,7 +2304,6 @@ class ChessScreenApp:
             best_idx = min(matching_indices, key=lambda i: abs(i - cur_ply))
             return states[best_idx].copy(stack=True), (best_idx, total_plies), full_match_moves
 
-        # Handle 1-ply / 2-ply lag between board DOM update and move-list DOM update
         if total_plies > 0:
             cont_from_seq = self._find_1_or_2_ply_continuation(states[-1], target_board_fen)
             if cont_from_seq is not None:
@@ -1874,7 +2327,6 @@ class ChessScreenApp:
                 ply_now = len(cont_from_ref.move_stack)
                 return cont_from_ref, (ply_now, max(ply_now, total_plies)), list(cont_from_ref.move_stack)
 
-        # Fallback for custom/puzzle positions without move history
         dom_board.castling_rights = self._infer_castling_rights(dom_board)
 
         last_moved_color = None
@@ -2170,7 +2622,7 @@ class ChessScreenApp:
 
                 def on_engine_ready():
                     self._refresh_personality_list(engine_dir, combo_choices)
-                    self._refresh_book_list(engine_dir)
+                    self._refresh_book_list(engine_dir, keep_selection=True)
                     self.engine_status_lbl.config(
                         text=f"✓ {bot_name} ({applied_threads} Threads, {ENGINE_HASH_MB}MB Hash)",
                         fg="#00ff66"
@@ -2226,14 +2678,14 @@ class ChessScreenApp:
     def _apply_rodent_book_locked(self):
         if not self.engine:
             return
-        if self._last_applied_book == "PYTHON_POLYGLOT_ONLY":
+        if self._last_applied_book == "PYTHON_BOOK_ONLY":
             return
         if "UseBook" in self.engine.options:
             try:
                 self.engine.configure({"UseBook": False})
             except Exception:
                 pass
-        self._last_applied_book = "PYTHON_POLYGLOT_ONLY"
+        self._last_applied_book = "PYTHON_BOOK_ONLY"
 
     def _apply_rodent_difficulty_locked(self, force_max=False):
         if not self.engine:
@@ -2264,7 +2716,6 @@ class ChessScreenApp:
             self._last_applied_book = None
             self._apply_rodent_book_locked()
 
-        # Always keep UCI_LimitStrength=False so Rodent IV never injects random eval_blur noise into MultiPV
         if self._last_applied_elo != "CLEAN_ALPHA_BETA":
             if "UCI_LimitStrength" in self.engine.options:
                 try:
@@ -2301,7 +2752,7 @@ class ChessScreenApp:
         right_frame = tk.Frame(
             main_container,
             bg="#0a0a0a",
-            width=430,
+            width=450,
             highlightthickness=1,
             highlightbackground="#262626"
         )
@@ -2312,7 +2763,7 @@ class ChessScreenApp:
         self.left_frame.pack(side=tk.LEFT, fill="both", expand=True)
         self.left_frame.bind("<Configure>", self._on_left_frame_resize)
 
-        # ================= ADAPTIVE CONTROLS BAR (TOP OR LEFT SIDE COLUMN) =================
+        # ================= ADAPTIVE CONTROLS BAR =================
         self.controls_frame = tk.Frame(self.left_frame, bg="#000000")
         self.controls_inner = tk.Frame(self.controls_frame, bg="#000000")
 
@@ -2379,7 +2830,7 @@ class ChessScreenApp:
 
         self.board_stage_frame = tk.Frame(self.left_frame, bg="#000000")
 
-        # --- CHESS.COM-STYLE OPENING BANNER ABOVE THE BOARD ---
+        # --- OPENING BANNER ABOVE THE BOARD ---
         self.opening_banner_frame = tk.Frame(
             self.board_stage_frame,
             bg="#111318",
@@ -2400,7 +2851,7 @@ class ChessScreenApp:
         )
         self.opening_title_lbl.pack(fill="x")
 
-        # --- BOARD CONTAINER BELOW OPENING BANNER ---
+        # --- BOARD CONTAINER ---
         self.board_center_area = tk.Frame(self.board_stage_frame, bg="#000000")
         self.board_center_area.pack(side=tk.TOP, fill="both", expand=True)
 
@@ -2431,9 +2882,9 @@ class ChessScreenApp:
 
         self._apply_controls_layout("top")
 
-        # ================= RIGHT SIDE (ENGINE + PRESETS + BOOK MOVES + TOP 3 MOVES + NAV + PGN) =================
+        # ================= RIGHT SIDE =================
         top_hdr = tk.Frame(right_frame, bg="#0a0a0a")
-        top_hdr.pack(fill="x", padx=12, pady=(6, 1))
+        top_hdr.pack(side=tk.TOP, fill="x", padx=12, pady=(6, 1))
 
         tk.Label(
             top_hdr,
@@ -2467,11 +2918,11 @@ class ChessScreenApp:
             font=("Consolas", 8),
             anchor="w"
         )
-        self.engine_status_lbl.pack(fill="x", padx=12, pady=(0, 3))
+        self.engine_status_lbl.pack(side=tk.TOP, fill="x", padx=12, pady=(0, 3))
 
-        # --- PRESET + ELO + PLAYER STYLE + OPENING BOOK BOX ---
+        # --- PRESET + ELO + PLAYER STYLE + OPENING BOOK (CHESSLY DEFAULT) BOX ---
         diff_frame = tk.Frame(right_frame, bg="#111111", highlightthickness=1, highlightbackground="#222222")
-        diff_frame.pack(fill="x", padx=12, pady=(0, 4))
+        diff_frame.pack(side=tk.TOP, fill="x", padx=12, pady=(0, 4))
 
         preset_row = tk.Frame(diff_frame, bg="#111111")
         preset_row.pack(fill="x", padx=12, pady=(5, 2))
@@ -2522,7 +2973,7 @@ class ChessScreenApp:
             highlightthickness=0,
             showvalue=False,
             sliderlength=16,
-            length=375,
+            length=395,
             cursor="hand2"
         )
         self.elo_slider.pack(padx=12, pady=(1, 2))
@@ -2561,7 +3012,7 @@ class ChessScreenApp:
         )
         self.pers_count_lbl.pack(side=tk.LEFT, padx=(6, 0))
 
-        # --- OPENING BOOK SELECTOR ROW (DEFAULTS TO main/rodent.bin) ---
+        # --- OPENING BOOK SELECTOR ROW (DEFAULTS TO CHESSLY/) ---
         book_row = tk.Frame(diff_frame, bg="#111111")
         book_row.pack(fill="x", padx=12, pady=(0, 4))
 
@@ -2582,10 +3033,26 @@ class ChessScreenApp:
             state="readonly",
             style="Dark.TCombobox",
             font=("Consolas", 8, "bold"),
-            width=19
+            width=18
         )
         self.book_combo.pack(side=tk.LEFT, fill="x", expand=True)
         self.book_combo.bind("<<ComboboxSelected>>", self._on_book_changed)
+
+        self.refresh_books_btn = tk.Button(
+            book_row,
+            text="↻",
+            command=self._rescan_all_books,
+            bg="#1f2937",
+            fg="#10b981",
+            activebackground="#374151",
+            activeforeground="#ffffff",
+            relief="flat",
+            font=("Consolas", 8, "bold"),
+            padx=5,
+            pady=1,
+            cursor="hand2"
+        )
+        self.refresh_books_btn.pack(side=tk.LEFT, padx=(4, 0))
 
         self.load_book_btn = tk.Button(
             book_row,
@@ -2601,7 +3068,7 @@ class ChessScreenApp:
             pady=1,
             cursor="hand2"
         )
-        self.load_book_btn.pack(side=tk.LEFT, padx=(4, 0))
+        self.load_book_btn.pack(side=tk.LEFT, padx=(3, 0))
 
         self.book_count_lbl = tk.Label(
             book_row,
@@ -2619,7 +3086,7 @@ class ChessScreenApp:
             highlightthickness=1,
             highlightbackground="#222222"
         )
-        time_box.pack(fill="x", padx=12, pady=(0, 4))
+        time_box.pack(side=tk.TOP, fill="x", padx=12, pady=(0, 4))
 
         self.time_value_lbl = tk.Label(
             time_box,
@@ -2644,7 +3111,7 @@ class ChessScreenApp:
             highlightthickness=0,
             showvalue=False,
             sliderlength=16,
-            length=375,
+            length=395,
             cursor="hand2"
         )
         self.time_slider.pack(padx=12, pady=(1, 1))
@@ -2673,7 +3140,7 @@ class ChessScreenApp:
             anchor="w",
             cursor="hand2"
         )
-        self.chk_eval.pack(fill="x", padx=14, pady=(0, 0))
+        self.chk_eval.pack(side=tk.TOP, fill="x", padx=14, pady=(0, 0))
 
         self.eval_detail_lbl = tk.Label(
             right_frame,
@@ -2683,155 +3150,80 @@ class ChessScreenApp:
             font=("Consolas", 8),
             anchor="w"
         )
-        self.eval_detail_lbl.pack(fill="x", padx=34, pady=(0, 1))
+        self.eval_detail_lbl.pack(side=tk.TOP, fill="x", padx=34, pady=(0, 1))
 
-        # --- 2) DEDICATED BOOK MOVES CHECKBOX + PANEL ---
-        self.chk_book = tk.Checkbutton(
-            right_frame,
-            text="Book Moves + All Book Arrows",
-            variable=self.show_book_var,
-            command=self._on_toggle_book,
-            bg="#0a0a0a",
-            fg="#10b981",
-            selectcolor="#1f2937",
-            activebackground="#0a0a0a",
-            activeforeground="#34d399",
-            font=("Consolas", 9, "bold"),
-            anchor="w",
-            cursor="hand2"
-        )
-        self.chk_book.pack(fill="x", padx=14, pady=(0, 1))
-
-        self.book_moves_frame = tk.Frame(
+        # --- ANCHOR BOTTOM PANELS FIRST SO CHESSLY MESSAGE EXPANDS INTO ALL REMAINING SPACE ---
+        # ================= COMPACT PGN NOTATION BOX (BOTTOM) =================
+        pgn_box = tk.Frame(
             right_frame,
             bg="#121212",
             highlightthickness=1,
-            highlightbackground="#1e3a2f"
+            highlightbackground="#262626"
         )
-        self.book_moves_frame.pack(fill="x", padx=12, pady=(0, 4))
+        pgn_box.pack(side=tk.BOTTOM, fill="x", padx=12, pady=(0, 6))
 
-        self.book_meta_lbl = tk.Label(
-            self.book_moves_frame,
-            text="Book: Disabled",
-            bg="#161b19",
-            fg="#6b7280",
+        pgn_header_bar = tk.Frame(pgn_box, bg="#18181b")
+        pgn_header_bar.pack(fill="x")
+
+        tk.Label(
+            pgn_header_bar,
+            text="PGN NOTATION:",
+            bg="#18181b",
+            fg="#9ca3af",
             font=("Consolas", 8, "bold"),
             anchor="w",
             padx=8,
             pady=2
-        )
-        self.book_meta_lbl.pack(fill="x")
+        ).pack(side=tk.LEFT)
 
-        book_body = tk.Frame(self.book_moves_frame, bg="#121212")
-        book_body.pack(fill="x", padx=6, pady=2)
-        book_body.columnconfigure(0, weight=1)
-        book_body.rowconfigure(0, weight=1)
-
-        self.book_text = tk.Text(
-            book_body,
-            height=2,
-            bg="#121212",
-            fg="#e5e7eb",
+        self.copy_pgn_btn = tk.Button(
+            pgn_header_bar,
+            text="📋 Copy",
+            command=self._copy_pgn_to_clipboard,
+            bg="#18181b",
+            fg="#60a5fa",
+            activebackground="#27272a",
+            activeforeground="#93c5fd",
             relief="flat",
-            bd=0,
+            font=("Consolas", 7, "bold"),
+            padx=6,
+            pady=1,
+            cursor="hand2"
+        )
+        self.copy_pgn_btn.pack(side=tk.RIGHT, padx=4)
+
+        pgn_body = tk.Frame(pgn_box, bg="#0d0d0d")
+        pgn_body.pack(fill="x", padx=6, pady=3)
+        pgn_body.columnconfigure(0, weight=1)
+        pgn_body.rowconfigure(0, weight=1)
+
+        self.pgn_text = tk.Text(
+            pgn_body,
+            height=3,
+            bg="#0d0d0d",
+            fg="#00ff66",
+            insertbackground="#ffffff",
+            relief="flat",
             highlightthickness=0,
             font=("Consolas", 8),
-            wrap="none",
+            wrap="word",
             padx=4,
             pady=1,
-            spacing1=1,
-            spacing3=1,
-            cursor="arrow"
         )
-        self.book_text.tag_configure("book_top", foreground="#10b981", font=("Consolas", 8, "bold"))
-        self.book_text.tag_configure("book_row", foreground="#38bdf8", font=("Consolas", 8, "bold"))
-        self.book_text.tag_configure("info_text", foreground="#6b7280", font=("Consolas", 8))
-        self.book_text.tag_configure("warn_text", foreground="#fbbf24", font=("Consolas", 8))
-        self.book_text.grid(row=0, column=0, sticky="nsew")
+        self.pgn_text.grid(row=0, column=0, sticky="nsew")
 
-        self.book_scroll = DarkAutoScrollbar(
-            book_body,
-            command=self.book_text.yview,
+        self.pgn_scroll = DarkAutoScrollbar(
+            pgn_body,
+            command=self.pgn_text.yview,
             width=7,
-            bg="#121212",
+            bg="#0d0d0d",
             thumb_color="#2a2a2e",
             hover_color="#4b5563",
         )
-        self.book_scroll.grid(row=0, column=1, sticky="ns", padx=(2, 0))
-        self.book_scroll.grid_remove()
-        self.book_text.config(yscrollcommand=self.book_scroll.set)
-        self._set_book_message("Check 'Book Moves + All Book Arrows' to show all book moves.", "info_text")
+        self.pgn_scroll.grid(row=0, column=1, sticky="ns", padx=(2, 0))
+        self.pgn_scroll.grid_remove()
 
-        # --- 3) DEDICATED TOP 3 ENGINE MOVES CHECKBOX + PANEL ---
-        self.chk_top3 = tk.Checkbutton(
-            right_frame,
-            text=f"Top 3 Moves + Arrows ({DEFAULT_MAX_TIME_SECONDS:.1f}s)",
-            variable=self.show_top3_var,
-            command=self._on_toggle_top3,
-            bg="#0a0a0a",
-            fg="#e5e7eb",
-            selectcolor="#1f2937",
-            activebackground="#0a0a0a",
-            activeforeground="#ffffff",
-            font=("Consolas", 9, "bold"),
-            anchor="w",
-            cursor="hand2"
-        )
-        self.chk_top3.pack(fill="x", padx=14, pady=(0, 1))
-
-        self.top3_frame = tk.Frame(
-            right_frame,
-            bg="#121212",
-            highlightthickness=1,
-            highlightbackground="#2a2a2a"
-        )
-        self.top3_frame.pack(fill="x", padx=12, pady=(0, 4))
-
-        self.top3_meta_lbl = tk.Label(
-            self.top3_frame,
-            text=f"Rank: 2000 Elo | Time: -- / {DEFAULT_MAX_TIME_SECONDS:.1f}s",
-            bg="#18181b",
-            fg="#60a5fa",
-            font=("Consolas", 8, "bold"),
-            anchor="w",
-            padx=8,
-            pady=2
-        )
-        self.top3_meta_lbl.pack(fill="x")
-
-        self.side1_header_lbl = tk.Label(
-            self.top3_frame,
-            text="⚪ WHITE (to move):",
-            bg="#121212",
-            fg="#f8fafc",
-            font=("Consolas", 8, "bold"),
-            anchor="w"
-        )
-        self.side1_header_lbl.pack(fill="x", padx=8, pady=(3, 1))
-
-        self.top3_text = tk.Text(
-            self.top3_frame,
-            height=4,
-            bg="#121212",
-            fg="#00ff66",
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
-            font=("Consolas", 8),
-            wrap="none",
-            padx=10,
-            pady=1,
-            cursor="arrow"
-        )
-        self.top3_text.tag_configure("rank1", foreground="#f59e0b", font=("Consolas", 8, "bold"))
-        self.top3_text.tag_configure("rank2", foreground="#38bdf8", font=("Consolas", 8, "bold"))
-        self.top3_text.tag_configure("rank3", foreground="#c084fc", font=("Consolas", 8, "bold"))
-        self.top3_text.tag_configure("move_text", foreground="#e5e7eb", font=("Consolas", 8))
-        self.top3_text.tag_configure("info_text", foreground="#6b7280", font=("Consolas", 8))
-        self.top3_text.tag_configure("warn_text", foreground="#fbbf24", font=("Consolas", 8))
-        self.top3_text.tag_configure("err_text", foreground="#ff5555", font=("Consolas", 8))
-        self.top3_text.pack(fill="x", pady=(0, 3))
-        self._set_top3_message("Check box to calculate & show engine arrows.", "info_text")
+        self.pgn_text.config(yscrollcommand=self.pgn_scroll.set)
 
         # ================= HISTORY NAVIGATION & MOVE VERDICT BOX =================
         sandbox_box = tk.Frame(
@@ -2840,7 +3232,7 @@ class ChessScreenApp:
             highlightthickness=1,
             highlightbackground="#2e3b4e"
         )
-        sandbox_box.pack(fill="x", padx=12, pady=(0, 4))
+        sandbox_box.pack(side=tk.BOTTOM, fill="x", padx=12, pady=(0, 4))
 
         nav_btn_row = tk.Frame(sandbox_box, bg="#121212")
         nav_btn_row.pack(fill="x", padx=8, pady=(4, 3))
@@ -2907,82 +3299,211 @@ class ChessScreenApp:
             font=("Consolas", 8),
             justify="left",
             anchor="nw",
-            wraplength=390,
+            wraplength=410,
             height=2
         )
         self.move_verdict_lbl.pack(fill="x", padx=8, pady=(0, 4))
 
-        # ================= COMPACT PGN NOTATION BOX =================
-        pgn_box = tk.Frame(
+        # --- 3) DEDICATED TOP 3 ENGINE MOVES PANEL (ANCHORED ABOVE NAV) ---
+        self.top3_frame = tk.Frame(
             right_frame,
             bg="#121212",
             highlightthickness=1,
-            highlightbackground="#262626"
+            highlightbackground="#2a2a2a"
         )
-        pgn_box.pack(fill="x", padx=12, pady=(0, 5))
+        self.top3_frame.pack(side=tk.BOTTOM, fill="x", padx=12, pady=(0, 4))
 
-        pgn_header_bar = tk.Frame(pgn_box, bg="#18181b")
-        pgn_header_bar.pack(fill="x")
-
-        tk.Label(
-            pgn_header_bar,
-            text="PGN NOTATION:",
+        self.top3_meta_lbl = tk.Label(
+            self.top3_frame,
+            text=f"Rank: 2000 Elo | Time: -- / {DEFAULT_MAX_TIME_SECONDS:.1f}s",
             bg="#18181b",
-            fg="#9ca3af",
+            fg="#60a5fa",
             font=("Consolas", 8, "bold"),
             anchor="w",
             padx=8,
             pady=2
-        ).pack(side=tk.LEFT)
-
-        self.copy_pgn_btn = tk.Button(
-            pgn_header_bar,
-            text="📋 Copy",
-            command=self._copy_pgn_to_clipboard,
-            bg="#18181b",
-            fg="#60a5fa",
-            activebackground="#27272a",
-            activeforeground="#93c5fd",
-            relief="flat",
-            font=("Consolas", 7, "bold"),
-            padx=6,
-            pady=1,
-            cursor="hand2"
         )
-        self.copy_pgn_btn.pack(side=tk.RIGHT, padx=4)
+        self.top3_meta_lbl.pack(fill="x")
 
-        pgn_body = tk.Frame(pgn_box, bg="#0d0d0d")
-        pgn_body.pack(fill="x", padx=6, pady=3)
-        pgn_body.columnconfigure(0, weight=1)
-        pgn_body.rowconfigure(0, weight=1)
+        self.side1_header_lbl = tk.Label(
+            self.top3_frame,
+            text="⚪ WHITE (to move):",
+            bg="#121212",
+            fg="#f8fafc",
+            font=("Consolas", 8, "bold"),
+            anchor="w"
+        )
+        self.side1_header_lbl.pack(fill="x", padx=8, pady=(3, 1))
 
-        self.pgn_text = tk.Text(
-            pgn_body,
-            height=3,
-            bg="#0d0d0d",
+        self.top3_text = tk.Text(
+            self.top3_frame,
+            height=4,
+            bg="#121212",
             fg="#00ff66",
-            insertbackground="#ffffff",
             relief="flat",
+            bd=0,
             highlightthickness=0,
             font=("Consolas", 8),
-            wrap="word",
+            wrap="none",
+            padx=10,
+            pady=1,
+            cursor="arrow"
+        )
+        self.top3_text.tag_configure("rank1", foreground="#f59e0b", font=("Consolas", 8, "bold"))
+        self.top3_text.tag_configure("rank2", foreground="#38bdf8", font=("Consolas", 8, "bold"))
+        self.top3_text.tag_configure("rank3", foreground="#c084fc", font=("Consolas", 8, "bold"))
+        self.top3_text.tag_configure("move_text", foreground="#e5e7eb", font=("Consolas", 8))
+        self.top3_text.tag_configure("info_text", foreground="#6b7280", font=("Consolas", 8))
+        self.top3_text.tag_configure("warn_text", foreground="#fbbf24", font=("Consolas", 8))
+        self.top3_text.tag_configure("err_text", foreground="#ff5555", font=("Consolas", 8))
+        self.top3_text.pack(fill="x", pady=(0, 3))
+        self._set_top3_message("Check box to calculate & show engine arrows.", "info_text")
+
+        self.chk_top3 = tk.Checkbutton(
+            right_frame,
+            text=f"Top 3 Moves + Arrows ({DEFAULT_MAX_TIME_SECONDS:.1f}s)",
+            variable=self.show_top3_var,
+            command=self._on_toggle_top3,
+            bg="#0a0a0a",
+            fg="#e5e7eb",
+            selectcolor="#1f2937",
+            activebackground="#0a0a0a",
+            activeforeground="#ffffff",
+            font=("Consolas", 9, "bold"),
+            anchor="w",
+            cursor="hand2"
+        )
+        self.chk_top3.pack(side=tk.BOTTOM, fill="x", padx=14, pady=(0, 1))
+
+        # --- 2) DEDICATED BOOK / CHESSLY MOVES + EXPANDABLE MESSAGE PANEL ---
+        self.chk_book = tk.Checkbutton(
+            right_frame,
+            text="Book Moves + Chessly Message",
+            variable=self.show_book_var,
+            command=self._on_toggle_book,
+            bg="#0a0a0a",
+            fg="#10b981",
+            selectcolor="#1f2937",
+            activebackground="#0a0a0a",
+            activeforeground="#34d399",
+            font=("Consolas", 9, "bold"),
+            anchor="w",
+            cursor="hand2"
+        )
+        self.chk_book.pack(side=tk.TOP, fill="x", padx=14, pady=(0, 1))
+
+        self.book_moves_frame = tk.Frame(
+            right_frame,
+            bg="#121212",
+            highlightthickness=1,
+            highlightbackground="#1e3a2f"
+        )
+        self.book_moves_frame.pack(side=tk.TOP, fill="both", expand=True, padx=12, pady=(0, 4))
+
+        self.book_meta_lbl = tk.Label(
+            self.book_moves_frame,
+            text="Book: Loading...",
+            bg="#161b19",
+            fg="#10b981",
+            font=("Consolas", 8, "bold"),
+            anchor="w",
+            padx=8,
+            pady=2
+        )
+        self.book_meta_lbl.pack(side=tk.TOP, fill="x")
+
+        book_body = tk.Frame(self.book_moves_frame, bg="#121212")
+        book_body.pack(side=tk.TOP, fill="x", padx=6, pady=2)
+        book_body.columnconfigure(0, weight=1)
+        book_body.rowconfigure(0, weight=1)
+
+        self.book_text = tk.Text(
+            book_body,
+            height=2,
+            bg="#121212",
+            fg="#e5e7eb",
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            font=("Consolas", 8),
+            wrap="none",
             padx=4,
             pady=1,
+            spacing1=1,
+            spacing3=1,
+            cursor="arrow"
         )
-        self.pgn_text.grid(row=0, column=0, sticky="nsew")
+        self.book_text.tag_configure("book_top", foreground="#10b981", font=("Consolas", 8, "bold"))
+        self.book_text.tag_configure("book_row", foreground="#38bdf8", font=("Consolas", 8, "bold"))
+        self.book_text.tag_configure("info_text", foreground="#6b7280", font=("Consolas", 8))
+        self.book_text.tag_configure("warn_text", foreground="#fbbf24", font=("Consolas", 8))
+        self.book_text.grid(row=0, column=0, sticky="nsew")
 
-        self.pgn_scroll = DarkAutoScrollbar(
-            pgn_body,
-            command=self.pgn_text.yview,
+        self.book_scroll = DarkAutoScrollbar(
+            book_body,
+            command=self.book_text.yview,
             width=7,
-            bg="#0d0d0d",
+            bg="#121212",
             thumb_color="#2a2a2e",
             hover_color="#4b5563",
         )
-        self.pgn_scroll.grid(row=0, column=1, sticky="ns", padx=(2, 0))
-        self.pgn_scroll.grid_remove()
+        self.book_scroll.grid(row=0, column=1, sticky="ns", padx=(2, 0))
+        self.book_scroll.grid_remove()
+        self.book_text.config(yscrollcommand=self.book_scroll.set)
 
-        self.pgn_text.config(yscrollcommand=self.pgn_scroll.set)
+        # --- CHESSLY COMMENT / MESSAGE BOX (EXPANDS TO FILL ALL FREE SPACE) ---
+        self.book_comment_header_lbl = tk.Label(
+            self.book_moves_frame,
+            text="💬 CHESSLY MESSAGE:",
+            bg="#14201c",
+            fg="#6ee7b7",
+            font=("Consolas", 7, "bold"),
+            anchor="w",
+            padx=8,
+            pady=2
+        )
+        self.book_comment_header_lbl.pack(side=tk.TOP, fill="x", pady=(2, 0))
+
+        comment_body = tk.Frame(self.book_moves_frame, bg="#0d1412")
+        comment_body.pack(side=tk.TOP, fill="both", expand=True, padx=6, pady=(2, 4))
+        comment_body.columnconfigure(0, weight=1)
+        comment_body.rowconfigure(0, weight=1)
+
+        self.book_comment_text = tk.Text(
+            comment_body,
+            height=4,
+            bg="#0d1412",
+            fg="#e5e7eb",
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            font=("Consolas", 9),
+            wrap="word",
+            padx=6,
+            pady=4,
+            spacing1=1,
+            spacing2=2,
+            cursor="arrow"
+        )
+        self.book_comment_text.tag_configure("comment_hdr", foreground="#38bdf8", font=("Consolas", 8, "bold"))
+        self.book_comment_text.tag_configure("comment_body", foreground="#e5e7eb", font=("Consolas", 9))
+        self.book_comment_text.tag_configure("muted", foreground="#6b7280", font=("Consolas", 8))
+        self.book_comment_text.grid(row=0, column=0, sticky="nsew")
+
+        self.book_comment_scroll = DarkAutoScrollbar(
+            comment_body,
+            command=self.book_comment_text.yview,
+            width=7,
+            bg="#0d1412",
+            thumb_color="#2a2a2e",
+            hover_color="#4b5563",
+        )
+        self.book_comment_scroll.grid(row=0, column=1, sticky="ns", padx=(2, 0))
+        self.book_comment_scroll.grid_remove()
+        self.book_comment_text.config(yscrollcommand=self.book_comment_scroll.set)
+
+        self._set_book_message("Loading opening courses...", "info_text")
+        self._set_book_comment_message("💬 CHESSLY MESSAGE:", [])
 
     def _copy_pgn_to_clipboard(self):
         game = chess.pgn.Game.from_board(self.board)
@@ -3507,11 +4028,6 @@ class ChessScreenApp:
     def _compute_top3_guaranteed_locked(
         self, board_obj, gen, t_start, eff_budget, max_depth=None
     ):
-        """
-        Interruptible MultiPV + full-legal-move verification.
-        Never drops quiet moves (evaluates ALL remaining legal moves if MultiPV
-        returns fewer than 3 lines) and always ranks strictly by mover score.
-        """
         legal_moves = list(board_obj.legal_moves)
         if not legal_moves:
             return [], 0
@@ -3580,7 +4096,6 @@ class ChessScreenApp:
             except Exception:
                 pass
 
-        # Full fallback across ALL remaining legal moves
         remaining_moves = [m for m in legal_moves if m not in evaluated_map]
         remaining_moves.sort(
             key=lambda m: self._quick_move_order_score(board_obj, m),
@@ -3684,7 +4199,6 @@ class ChessScreenApp:
         black_h = h - white_h
 
         if self.flipped:
-            # User is playing as BLACK -> Black bar at the BOTTOM, White bar at the TOP
             self.eval_canvas.create_rectangle(0, 0, w, white_h, fill="#f3f4f6", outline="")
             self.eval_canvas.create_rectangle(0, white_h, w, h, fill="#262626", outline="")
             self.eval_canvas.create_line(0, h // 2, w, h // 2, fill="#ef4444", width=1)
@@ -3704,7 +4218,6 @@ class ChessScreenApp:
                     fill="#111111"
                 )
         else:
-            # User is playing as WHITE -> White bar at the BOTTOM, Black bar at the TOP
             self.eval_canvas.create_rectangle(0, 0, w, black_h, fill="#262626", outline="")
             self.eval_canvas.create_rectangle(0, black_h, w, h, fill="#f3f4f6", outline="")
             self.eval_canvas.create_line(0, h // 2, w, h // 2, fill="#ef4444", width=1)
@@ -3869,7 +4382,6 @@ class ChessScreenApp:
             self.is_analyzing = False
 
             if self.board.fen() != fen_snapshot:
-                # Board changed while worker finished -> immediately re-trigger for current board
                 self._sync_book_and_engine_state(run_engine=True)
                 return
 
@@ -3922,7 +4434,7 @@ class ChessScreenApp:
 
         self.root.after(0, update_ui)
 
-    # ================= BOARD DRAWING (COORDINATES + BOOK/ENGINE ARROWS) =================
+    # ================= BOARD DRAWING (COORDINATES + CHESSLY HIGHLIGHTS + ARROWS) =================
     def _toggle_flip(self):
         self.flipped = not self.flipped
         self._draw_board()
@@ -3959,7 +4471,7 @@ class ChessScreenApp:
         sq = self.board_size / 8.0
         return (col + 0.5) * sq, (row + 0.5) * sq
 
-    def _draw_single_arrow(self, move, color, width, arrow_shape):
+    def _draw_single_arrow(self, move, color, width, arrow_shape, dash=None):
         sq = self.board_size / 8.0
         x1, y1 = self._square_to_canvas_center(move.from_square)
         x2, y2 = self._square_to_canvas_center(move.to_square)
@@ -3980,19 +4492,48 @@ class ChessScreenApp:
         ex = x2 - ux * end_pad
         ey = y2 - uy * end_pad
 
-        self.canvas.create_line(
-            sx, sy, ex, ey,
-            fill=color,
-            width=width,
-            arrow=tk.LAST,
-            arrowshape=arrow_shape,
-            capstyle=tk.ROUND
-        )
+        kwargs = {
+            "fill": color,
+            "width": width,
+            "arrow": tk.LAST,
+            "arrowshape": arrow_shape,
+            "capstyle": tk.ROUND,
+        }
+        if dash:
+            kwargs["dash"] = dash
+        self.canvas.create_line(sx, sy, ex, ey, **kwargs)
+
+    def _draw_chessly_comment_arrows(self):
+        if not self.show_book_var.get():
+            return
+        sq = self.board_size / 8.0
+        arrow_specs = [
+            ("threats", "#ef4444"),
+            ("opportunities", "#22c55e"),
+        ]
+        for key, color in arrow_specs:
+            for raw_arrow in self.current_chessly_arrows.get(key, []):
+                parts = raw_arrow.replace(" ", "").split("-")
+                if len(parts) != 2:
+                    continue
+                try:
+                    sq_from = chess.parse_square(parts[0].lower())
+                    sq_to = chess.parse_square(parts[1].lower())
+                except Exception:
+                    continue
+                self._draw_single_arrow(
+                    chess.Move(sq_from, sq_to),
+                    color=color,
+                    width=max(2.5, round(sq * 0.06)),
+                    arrow_shape=(round(sq * 0.16), round(sq * 0.19), round(sq * 0.10)),
+                    dash=(6, 4),
+                )
 
     def _draw_move_arrows(self):
         sq = self.board_size / 8.0
 
-        # 1) When Book Moves is active and book moves exist: draw ALL possible book arrows!
+        self._draw_chessly_comment_arrows()
+
         if self.show_book_var.get() and self.current_book_moves:
             total = len(self.current_book_moves)
             for idx in range(total - 1, -1, -1):
@@ -4014,7 +4555,6 @@ class ChessScreenApp:
                 self._draw_single_arrow(mv, color, width, arrow_shape)
             return
 
-        # 2) Otherwise, if Top 3 Engine Moves is active, draw the 3 engine arrows
         if not self.show_top3_var.get() or not self.top3_arrows:
             return
 
@@ -4047,6 +4587,20 @@ class ChessScreenApp:
         light_color = "#ebecd0"
         dark_color = "#779556"
 
+        threat_sqs = set()
+        opp_sqs = set()
+        if self.show_book_var.get():
+            for s in self.current_chessly_highlights.get("threats", []):
+                try:
+                    threat_sqs.add(chess.parse_square(s.lower()))
+                except Exception:
+                    pass
+            for s in self.current_chessly_highlights.get("opportunities", []):
+                try:
+                    opp_sqs.add(chess.parse_square(s.lower()))
+                except Exception:
+                    pass
+
         sq = self.board_size / 8.0
         font_px = max(16, int(sq * 0.62))
         coord_px = max(8, int(sq * 0.18))
@@ -4070,6 +4624,12 @@ class ChessScreenApp:
                 if square == self.selected_square:
                     color = "#f6f669"
                     coord_fg = dark_color
+                elif square in threat_sqs:
+                    color = "#f5a3a3" if is_light else "#c96161"
+                    coord_fg = "#5c1616" if is_light else "#ffe4e4"
+                elif square in opp_sqs:
+                    color = "#a7e8bd" if is_light else "#4d9e6b"
+                    coord_fg = "#124224" if is_light else "#e8fff0"
                 else:
                     color = light_color if is_light else dark_color
                     coord_fg = dark_color if is_light else light_color
