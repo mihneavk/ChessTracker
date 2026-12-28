@@ -118,6 +118,16 @@ BOOK_ARROW_PALETTE = [
     "#94a3b8",  # #6+ book moves    - Slate Cyan
 ]
 
+# Book Move Extension (auto top-3 continuation up to turn N)
+DEFAULT_BOOK_EXT_TURNS = 15
+BOOK_EXT_MAX_SLIDER = 40
+BOOK_EXT_ARROW_COLOR = "#22d3ee"  # Cyan distinct față de verdele book (#10b981) și amber Top 3 (#f59e0b)
+BOOK_EXT_ARROW_PALETTE = [
+    "#22d3ee",  # #1 Ext. Book - Cyan (gros)
+    "#60a5fa",  # #2 Ext. Book - Blue (mediu)
+    "#a78bfa",  # #3 Ext. Book - Soft Violet (subțire)
+]
+
 # ECO Opening Encyclopedia (A00 - E99) for Chess.com-style opening banner
 ECO_OPENING_LINES = [
     ("A00", "Uncommon Opening", ""),
@@ -789,6 +799,14 @@ class ChessScreenApp:
         self.current_chessly_highlights = {"threats": [], "opportunities": []}
         self.current_chessly_source = None  # matched course dict
 
+        # Book Move Extension state
+        self.book_ext_enabled_var = tk.BooleanVar(value=True)
+        self.book_ext_turns_var = tk.IntVar(value=DEFAULT_BOOK_EXT_TURNS)
+        self.book_ext_fen = None
+        self.book_ext_result = None      # dict: moves (top 3), depth, elapsed
+        self.book_ext_running = False
+        self._last_book_ext_eligible = False
+
         # Presets + Separate toggles for Evaluation, Book Moves (ON by default for Chessly), and Top 3 Engine Moves
         default_cfg = ANALYSIS_PRESETS[DEFAULT_PRESET_NAME]
         self.preset_var = tk.StringVar(value=DEFAULT_PRESET_NAME)
@@ -1204,6 +1222,7 @@ class ChessScreenApp:
             return
 
         self._last_applied_book = None
+        self._clear_book_ext_cache()
         self._sync_book_and_engine_state(run_engine=True)
 
     def _get_active_chessly_courses_for_board(self, board_obj):
@@ -1437,6 +1456,14 @@ class ChessScreenApp:
             return
 
         matched_book = next((item for item in self.current_book_moves if item[0] == move), None)
+        matched_ext = (
+            next(
+                (item for item in self.book_ext_result.get("moves", []) if item["move"] == move),
+                None
+            )
+            if self._is_book_ext_display_active()
+            else None
+        )
 
         if not self.sandbox_mode:
             self.sandbox_mode = True
@@ -1452,6 +1479,7 @@ class ChessScreenApp:
         self.selected_square = None
         self.legal_targets_for_selected = set()
         self._clear_top3_cache()
+        self._clear_book_ext_cache()
 
         self._update_pgn_display()
         self._update_nav_buttons()
@@ -1464,6 +1492,17 @@ class ChessScreenApp:
                 fg="#10b981"
             )
             self._sync_book_and_engine_state(run_engine=True)
+
+        elif matched_ext is not None:
+            rank = matched_ext["rank"]
+            verdict_name = "Ext. Book Best Move" if rank == 1 else f"Ext. Book Move #{rank}"
+            verdict_col = BOOK_EXT_ARROW_PALETTE[min(rank - 1, len(BOOK_EXT_ARROW_PALETTE) - 1)]
+            self.move_verdict_lbl.config(
+                text=f"🧭 {san_move}: {verdict_name} [{matched_ext['eval_str']}]\nContinuing up to turn {self._get_book_ext_max_turns()}...",
+                fg=verdict_col
+            )
+            self._sync_book_and_engine_state(run_engine=True)
+
         else:
             self.is_evaluating_verdict = True
             self._sync_book_and_engine_state(run_engine=False)
@@ -1608,6 +1647,362 @@ class ChessScreenApp:
         self.book_text.config(state="disabled")
         self.root.after_idle(lambda: self.book_scroll.set(*self.book_text.yview()))
 
+    # ================= BOOK MOVE EXTENSION (TOP 3 UP TO TURN N) =================
+    def _clear_book_ext_cache(self):
+        self.book_ext_fen = None
+        self.book_ext_result = None
+        self.book_ext_running = False
+
+    def _get_book_ext_max_turns(self):
+        try:
+            return max(1, min(BOOK_EXT_MAX_SLIDER, int(self.book_ext_turns_var.get())))
+        except Exception:
+            return DEFAULT_BOOK_EXT_TURNS
+
+    def _get_player_color(self):
+        # Consistent cu _get_active_chessly_courses_for_board (Chess.com setează flipped=True pentru Negru)
+        return chess.BLACK if self.flipped else chess.WHITE
+
+    def _check_book_ext_eligibility(self, book_moves_count, max_turns=None):
+        if not self.show_book_var.get() or not self.book_ext_enabled_var.get():
+            return False
+        spec = self.book_map.get(self.book_var.get())
+        if not isinstance(spec, dict) or spec.get("kind") not in ("chessly", "chessly_auto", "polyglot"):
+            return False
+        if book_moves_count > 0:
+            return False
+        if self.board.is_game_over() or not self.board.is_valid():
+            return False
+        limit_n = self._get_book_ext_max_turns() if max_turns is None else max_turns
+        if self.board.fullmove_number > limit_n:
+            return False
+        # Pentru a calcula și pe tura adversarului, comentează cele 2 linii de mai jos:
+        if self.board.turn != self._get_player_color():
+            return False
+        return True
+
+    def _is_book_ext_display_active(self):
+        return (
+            self.book_ext_result is not None
+            and bool(self.book_ext_result.get("moves"))
+            and self.book_ext_fen == self.board.fen()
+            and self._check_book_ext_eligibility(len(self.current_book_moves))
+        )
+
+    def _on_toggle_book_ext(self):
+        n_turns = self._get_book_ext_max_turns()
+        fg_col = "#22d3ee" if self.book_ext_enabled_var.get() else "#6b7280"
+        self.book_ext_turns_lbl.config(text=f"≤ tura {n_turns}", fg=fg_col)
+
+        if not self.book_ext_enabled_var.get():
+            self.book_ext_running = False
+            self.analysis_generation += 1
+        elif not self._ensure_engine_ready():
+            self.book_ext_enabled_var.set(False)
+            self.book_ext_turns_lbl.config(fg="#6b7280")
+            return
+
+        self._sync_book_and_engine_state(run_engine=True)
+
+    def _on_book_ext_turns_changed(self, val=None):
+        try:
+            n_turns = int(round(float(val))) if val is not None else int(self.book_ext_turns_var.get())
+        except Exception:
+            n_turns = DEFAULT_BOOK_EXT_TURNS
+        n_turns = max(1, min(BOOK_EXT_MAX_SLIDER, n_turns))
+
+        if self.book_ext_turns_var.get() != n_turns:
+            self.book_ext_turns_var.set(n_turns)
+
+        fg_col = "#22d3ee" if self.book_ext_enabled_var.get() else "#6b7280"
+        self.book_ext_turns_lbl.config(text=f"≤ tura {n_turns}", fg=fg_col)
+
+        was_active = self._last_book_ext_eligible
+        now_active = self._check_book_ext_eligibility(len(self.current_book_moves), max_turns=n_turns)
+
+        if was_active != now_active:
+            self._sync_book_and_engine_state(run_engine=True)
+        elif now_active and self.book_ext_result and self.book_ext_fen == self.board.fen():
+            self._render_book_ext_result(self.book_ext_result, max_turns=n_turns)
+        elif (
+            self.show_book_var.get()
+            and self.book_ext_enabled_var.get()
+            and len(self.current_book_moves) == 0
+            and not now_active
+        ):
+            cur_turn = self.board.fullmove_number
+            my_color = self._get_player_color()
+            book_selected = self.book_var.get()
+            spec = self.book_map.get(book_selected)
+            if isinstance(spec, dict) and spec.get("kind") in ("chessly", "chessly_auto", "polyglot"):
+                if cur_turn > n_turns:
+                    self.book_meta_lbl.config(
+                        text=f"Out of book [{book_selected}] | Ext. oprită (tura {cur_turn} > {n_turns})",
+                        fg="#9ca3af"
+                    )
+                    self._set_book_message(
+                        f"Extensia book s-a oprit (tura {cur_turn} > limita {n_turns}).",
+                        "info_text"
+                    )
+                elif self.board.turn != my_color and not self.board.is_game_over():
+                    color_ro = "Alb" if my_color == chess.WHITE else "Negru"
+                    self.book_meta_lbl.config(
+                        text=f"🧭 Ext. Book ({cur_turn}/{n_turns}) | Aștept adversarul...",
+                        fg="#67e8f9"
+                    )
+                    self._set_book_message(
+                        f"Extensie activă până la tura {n_turns} ({color_ro}).\nSe vor calcula top 3 mutări pe tura ta.",
+                        "ext_info"
+                    )
+
+    def _render_book_ext_result(self, ext_res, max_turns=None):
+        if not ext_res or not ext_res.get("moves"):
+            return
+        limit_n = self._get_book_ext_max_turns() if max_turns is None else max_turns
+        cur_turn = self.board.fullmove_number
+        moves = ext_res["moves"]
+        top_mv = moves[0]
+        depth = ext_res["depth"]
+        elapsed = ext_res["elapsed"]
+        prof = self._get_rank_profile()
+        style_tag = self._get_active_style_tag()
+
+        self.book_meta_lbl.config(
+            text=f"🧭 Ext. Book (tura {cur_turn}/{limit_n}) | Best: {top_mv['san']} [{top_mv['eval_str']}] ({len(moves)} var.)",
+            fg="#22d3ee"
+        )
+
+        self.book_text.config(state="normal", height=max(2, len(moves) + 1))
+        self._clear_book_preview_canvases()
+        self.book_text.delete("1.0", tk.END)
+
+        for idx, item in enumerate(moves):
+            if idx > 0:
+                self.book_text.insert(tk.END, "\n")
+
+            mv = item["move"]
+            san = item["san"]
+            ev_str = item["eval_str"]
+            line_rest = item["line_rest"]
+            rank_num = item["rank"]
+
+            color = BOOK_EXT_ARROW_PALETTE[min(idx, len(BOOK_EXT_ARROW_PALETTE) - 1)]
+            if idx == 0:
+                width, arrowshape = 3.8, (6, 7, 4)
+            elif idx == 1:
+                width, arrowshape = 2.5, (6, 7, 3)
+            else:
+                width, arrowshape = 1.8, (5, 6, 3)
+
+            mini_cv = tk.Canvas(
+                self.book_text,
+                width=26,
+                height=12,
+                bg="#121212",
+                highlightthickness=0,
+                bd=0
+            )
+            mini_cv.create_line(
+                1, 6, 24, 6,
+                fill=color,
+                width=width,
+                arrow=tk.LAST,
+                arrowshape=arrowshape,
+                capstyle=tk.ROUND
+            )
+            self.book_preview_canvases.append(mini_cv)
+
+            rank_tag = f"ext_rank_{idx}"
+            self.book_text.tag_configure(
+                rank_tag,
+                foreground=color,
+                font=("Consolas", 8, "bold")
+            )
+            self.book_text.insert(tk.END, f"{rank_num:>2}. ", rank_tag)
+            self.book_text.window_create(tk.END, window=mini_cv, align="center")
+
+            cont_str = f" -> {line_rest}" if line_rest else ""
+            link_tag = f"book_ext_mv_{idx}"
+            self.book_text.tag_configure(
+                link_tag,
+                foreground="#67e8f9" if idx == 0 else "#e5e7eb",
+                font=("Consolas", 8, "bold" if idx == 0 else "normal")
+            )
+            self.book_text.tag_bind(link_tag, "<Button-1>", lambda _e, m=mv: self._play_book_move(m))
+            self.book_text.tag_bind(link_tag, "<Enter>", lambda _e: self.book_text.config(cursor="hand2"))
+            self.book_text.tag_bind(link_tag, "<Leave>", lambda _e: self.book_text.config(cursor="arrow"))
+
+            self.book_text.insert(tk.END, f" {san:<5} [{ev_str:>4}]{cont_str}", link_tag)
+
+        depth_tag = f" • d{depth}" if depth > 0 else ""
+        self.book_text.insert(
+            tk.END,
+            f"\n    Tura {cur_turn}/{limit_n} • {prof['rank_short']}{style_tag}{depth_tag} • {elapsed:.2f}s (click pt. test)",
+            "ext_info"
+        )
+
+        self.book_text.config(state="disabled")
+        self.root.after_idle(lambda: self.book_scroll.set(*self.book_text.yview()))
+
+    def _request_book_ext_analysis(self):
+        cur_turn = self.board.fullmove_number
+        max_turns = self._get_book_ext_max_turns()
+
+        if self.engine is None:
+            self.book_meta_lbl.config(
+                text=f"⏳ Ext. Book ({cur_turn}/{max_turns}) | Pornire motor...",
+                fg="#fbbf24"
+            )
+            self._set_book_message(
+                "Rodent IV se conectează... extensia book va calcula automat.",
+                "warn_text"
+            )
+            return
+
+        self.analysis_generation += 1
+        gen = self.analysis_generation
+        self.is_analyzing = False
+        self.book_ext_running = True
+
+        board_snapshot = self.board.copy(stack=False)
+        fen_snapshot = board_snapshot.fen()
+        self.book_ext_fen = fen_snapshot
+        self.book_ext_result = None
+
+        prof = self._get_rank_profile()
+        style_tag = self._get_active_style_tag()
+        ui_start = time.monotonic()
+
+        self.book_meta_lbl.config(
+            text=f"⏳ Ext. Book ({cur_turn}/{max_turns}) | 0.0s ({prof['cap_sec']:.1f}s)",
+            fg="#fbbf24"
+        )
+        self._set_book_message(
+            f"Fără book-move-uri la tura {cur_turn}. Calculez top 3 mutări...",
+            "warn_text"
+        )
+        if self.show_eval_var.get():
+            self.eval_detail_lbl.config(
+                text=f"Evaluating ({prof['rank_short']}{style_tag}): calculating...",
+                fg="#fbbf24"
+            )
+
+        def tick_ext_timer():
+            if not self.book_ext_running or self.analysis_generation != gen:
+                return
+            elapsed = time.monotonic() - ui_start
+            live_n = self._get_book_ext_max_turns()
+            self.book_meta_lbl.config(
+                text=f"⏳ Ext. Book ({cur_turn}/{live_n}) | {elapsed:.1f}s ({prof['cap_sec']:.1f}s)",
+                fg="#fbbf24"
+            )
+            self.root.after(150, tick_ext_timer)
+
+        self.root.after(150, tick_ext_timer)
+
+        threading.Thread(
+            target=self._run_book_ext_worker,
+            args=(board_snapshot, fen_snapshot, gen, prof, style_tag),
+            daemon=True
+        ).start()
+
+    def _run_book_ext_worker(self, board_snapshot, fen_snapshot, gen, prof, style_tag):
+        ext_res = None
+        error_msg = None
+        completed_for_gen = False
+
+        with self.engine_lock:
+            if self.engine is None or self.analysis_generation != gen:
+                return
+            t_start = time.monotonic()
+            try:
+                self._apply_rodent_difficulty_locked(force_max=False)
+                top3_lines, max_depth_reached = self._compute_top3_guaranteed_locked(
+                    board_snapshot,
+                    gen=gen,
+                    t_start=t_start,
+                    eff_budget=max(0.15, prof["eff_budget"]),
+                    max_depth=prof["max_depth"],
+                )
+
+                if self.analysis_generation == gen and top3_lines:
+                    moves_list = []
+                    for _rank_num, san0, ev_str, line_txt, ev_cp, mv_obj in top3_lines:
+                        if mv_obj not in board_snapshot.legal_moves:
+                            continue
+                        parts = line_txt.split()
+                        line_rest = " ".join(parts[1:]) if len(parts) > 1 else ""
+                        moves_list.append({
+                            "rank": len(moves_list) + 1,
+                            "move": mv_obj,
+                            "san": san0,
+                            "eval_str": ev_str,
+                            "eval_cp": ev_cp,
+                            "line_rest": line_rest,
+                        })
+
+                    if moves_list:
+                        ext_res = {
+                            "moves": moves_list,
+                            "depth": max_depth_reached,
+                            "elapsed": time.monotonic() - t_start,
+                        }
+
+                completed_for_gen = (self.analysis_generation == gen)
+            except Exception as e:
+                error_msg = str(e)
+                self._restart_engine_locked()
+                completed_for_gen = (self.analysis_generation == gen)
+
+        def update_ui():
+            if self.analysis_generation != gen:
+                return
+            self.book_ext_running = False
+
+            if self.board.fen() != fen_snapshot:
+                self._sync_book_and_engine_state(run_engine=True)
+                return
+
+            if not completed_for_gen:
+                return
+
+            if not self._check_book_ext_eligibility(len(self.current_book_moves)):
+                self._sync_book_and_engine_state(run_engine=True)
+                return
+
+            if error_msg or not ext_res:
+                self.book_ext_fen = None
+                self.book_ext_result = None
+                self.book_meta_lbl.config(text="Eroare extensie book", fg="#ff5555")
+                self._set_book_message(
+                    f"Nu s-a putut calcula extensia: {error_msg or 'fără mutări'}",
+                    "warn_text"
+                )
+                return
+
+            self.book_ext_fen = fen_snapshot
+            self.book_ext_result = ext_res
+
+            cur_turn = self.board.fullmove_number
+            max_turns = self._get_book_ext_max_turns()
+            self._render_book_ext_result(ext_res, max_turns=max_turns)
+
+            if self.show_eval_var.get():
+                top_mv = ext_res["moves"][0]
+                self.current_eval_cp = top_mv["eval_cp"]
+                self.current_eval_text = top_mv["eval_str"]
+                self._draw_eval_bar()
+                who = "White" if top_mv["eval_cp"] > 0.2 else ("Black" if top_mv["eval_cp"] < -0.2 else "Equal")
+                depth_tag = f" | d{ext_res['depth']}" if ext_res["depth"] > 0 else ""
+                self.eval_detail_lbl.config(
+                    text=f"Score: {top_mv['eval_str']} ({who}) [{prof['rank_short']}{style_tag}{depth_tag}, Ext. {cur_turn}/{max_turns}]",
+                    fg="#00ff66"
+                )
+
+            self._draw_board()
+
+        self.root.after(0, update_ui)
+
     def _sync_book_and_engine_state(self, run_engine=True):
         eco, name = self._detect_current_opening()
         self.current_opening_code = eco
@@ -1621,7 +2016,9 @@ class ChessScreenApp:
 
         book_moves = []
         chessly_res = None
-        is_chessly_mode = isinstance(spec, dict) and spec.get("kind") in ("chessly", "chessly_auto")
+        spec_kind = spec.get("kind") if isinstance(spec, dict) else None
+        is_chessly_mode = spec_kind in ("chessly", "chessly_auto")
+        has_real_book = spec_kind in ("chessly", "chessly_auto", "polyglot")
 
         self.current_chessly_comments = []
         self.current_chessly_meta = ""
@@ -1644,6 +2041,12 @@ class ChessScreenApp:
 
         self.current_book_moves = book_moves
 
+        cur_turn = self.board.fullmove_number
+        max_turns = self._get_book_ext_max_turns()
+        my_color = self._get_player_color()
+        ext_eligible = self._check_book_ext_eligibility(len(book_moves), max_turns=max_turns)
+        self._last_book_ext_eligible = ext_eligible
+
         if self.current_chessly_source:
             c_info = self.current_chessly_source
             banner_txt = f"♟ [{c_info['colorTag']}] {c_info['courseName']}"
@@ -1659,33 +2062,30 @@ class ChessScreenApp:
 
         if want_book and book_moves:
             banner_txt += f"   [{len(book_moves)} mutări]"
+        elif want_book and ext_eligible:
+            banner_txt += f"   [Ext. {cur_turn}/{max_turns}]"
         self.opening_title_lbl.config(text=banner_txt, fg=banner_fg)
 
         if not want_book:
+            self.book_ext_running = False
             self.book_meta_lbl.config(text=f"Book: {book_selected} | Disabled", fg="#6b7280")
             self._set_book_message("Check 'Book Moves + Chessly Message' to show moves & messages.", "info_text")
             self._set_book_comment_message("💬 MESSAGE:", [])
         elif book_selected == "Off (Engine Only)":
+            self.book_ext_running = False
             self.book_meta_lbl.config(text="Book: Off (Engine Only)", fg="#fbbf24")
             self._set_book_message("Select a Chessly course (.json) or .bin book above.", "warn_text")
             self._set_book_comment_message("💬 MESSAGE:", [])
-        elif is_chessly_mode and chessly_res:
+        elif is_chessly_mode and chessly_res and book_moves:
+            self.book_ext_running = False
             c_info = chessly_res["course"]
-            if book_moves:
-                top_san = book_moves[0][1]
-                self.book_meta_lbl.config(
-                    text=f"✓ {c_info['courseName']} [{c_info['colorTag']}] | Joacă: {top_san} ({len(book_moves)} var.)",
-                    fg="#10b981"
-                )
-                self._render_book_moves_list(book_moves)
-            else:
-                self.book_meta_lbl.config(
-                    text=f"✓ {c_info['courseName']} [{c_info['colorTag']}] | Final de linie",
-                    fg="#38bdf8"
-                )
-                self._set_book_message("Nu mai există mutări salvate din această poziție.", "info_text")
+            top_san = book_moves[0][1]
+            self.book_meta_lbl.config(
+                text=f"✓ {c_info['courseName']} [{c_info['colorTag']}] | Joacă: {top_san} ({len(book_moves)} var.)",
+                fg="#10b981"
+            )
+            self._render_book_moves_list(book_moves)
 
-            # Keep previous Chessly comment if current position has none
             cur_comments = self._extract_nonempty_comments(self.current_chessly_comments)
             if cur_comments:
                 msg_hdr = f"💬 {self.current_chessly_meta}" if self.current_chessly_meta else "💬 CHESSLY MESSAGE:"
@@ -1698,6 +2098,7 @@ class ChessScreenApp:
                     msg_hdr = f"💬 {self.current_chessly_meta}" if self.current_chessly_meta else "💬 CHESSLY MESSAGE:"
                     self._set_book_comment_message(msg_hdr, [], from_move=None)
         elif book_moves:
+            self.book_ext_running = False
             self.book_meta_lbl.config(
                 text=f"✓ {book_selected} | {len(book_moves)} book move(s) (click to test)",
                 fg="#10b981"
@@ -1705,23 +2106,62 @@ class ChessScreenApp:
             self._render_book_moves_list(book_moves)
             self._set_book_comment_message("💬 MESSAGE (doar pentru cursuri Chessly):", [])
         else:
-            self.book_meta_lbl.config(
-                text=f"Out of book [{book_selected}] | 0 moves",
-                fg="#9ca3af"
-            )
+            # Fără mutări de book — păstrează ultimul mesaj Chessly dacă există
             if is_chessly_mode:
-                self._set_book_message("Out of Chessly course — nu există această poziție în fișierul ales.", "info_text")
-                prev_comments, prev_hdr, from_mv = self._find_latest_chessly_comments(self.board)
-                if prev_comments:
-                    self._set_book_comment_message(prev_hdr, prev_comments, from_move=from_mv)
+                cur_comments = self._extract_nonempty_comments(self.current_chessly_comments)
+                if cur_comments:
+                    msg_hdr = f"💬 {self.current_chessly_meta}" if self.current_chessly_meta else "💬 CHESSLY MESSAGE:"
+                    self._set_book_comment_message(msg_hdr, cur_comments, from_move=None)
                 else:
-                    self._set_book_comment_message("💬 CHESSLY MESSAGE:", [])
+                    prev_comments, prev_hdr, from_mv = self._find_latest_chessly_comments(self.board)
+                    if prev_comments:
+                        self._set_book_comment_message(prev_hdr, prev_comments, from_move=from_mv)
+                    else:
+                        msg_hdr = f"💬 {self.current_chessly_meta}" if self.current_chessly_meta else "💬 CHESSLY MESSAGE:"
+                        self._set_book_comment_message(msg_hdr, [], from_move=None)
             else:
-                self._set_book_message("Out of book — no theory moves left for this position.", "info_text")
-                self._set_book_comment_message("💬 MESSAGE:", [])
+                self._set_book_comment_message("💬 MESSAGE (doar pentru cursuri Chessly):", [])
 
+            if not ext_eligible:
+                self.book_ext_running = False
+                if has_real_book and self.book_ext_enabled_var.get():
+                    if self.board.is_game_over():
+                        self.book_meta_lbl.config(text="Out of book | Partidă încheiată", fg="#9ca3af")
+                        self._set_book_message("Partida s-a încheiat — extensia book s-a oprit.", "info_text")
+                    elif cur_turn > max_turns:
+                        self.book_meta_lbl.config(
+                            text=f"Out of book [{book_selected}] | Ext. oprită (tura {cur_turn} > {max_turns})",
+                            fg="#9ca3af"
+                        )
+                        self._set_book_message(
+                            f"Extensia book s-a oprit (tura {cur_turn} > limita {max_turns}).",
+                            "info_text"
+                        )
+                    elif self.board.turn != my_color:
+                        color_ro = "Alb" if my_color == chess.WHITE else "Negru"
+                        self.book_meta_lbl.config(
+                            text=f"🧭 Ext. Book ({cur_turn}/{max_turns}) | Aștept adversarul...",
+                            fg="#67e8f9"
+                        )
+                        self._set_book_message(
+                            f"Extensie activă până la tura {max_turns} ({color_ro}).\nSe vor calcula top 3 mutări pe tura ta.",
+                            "ext_info"
+                        )
+                    else:
+                        self.book_meta_lbl.config(text=f"Out of book [{book_selected}] | 0 moves", fg="#9ca3af")
+                        self._set_book_message("Waiting for stable board position...", "info_text")
+                else:
+                    self.book_meta_lbl.config(
+                        text=f"Out of book [{book_selected}] | 0 moves",
+                        fg="#9ca3af"
+                    )
+                    if is_chessly_mode:
+                        self._set_book_message("Out of Chessly course — nu există această poziție în fișierul ales.", "info_text")
+                    else:
+                        self._set_book_message("Out of book — no theory moves left for this position.", "info_text")
+
+        # 1) Dacă există book moves, pune Top 3 pe pauză
         book_blocks_top3 = (want_book and len(book_moves) > 0)
-
         if want_top3 and book_blocks_top3:
             self.analysis_generation += 1
             self.is_analyzing = False
@@ -1739,6 +2179,77 @@ class ChessScreenApp:
                 self._request_engine_analysis(skip_top3=True)
             return
 
+        # 2) Dacă extensia book este eligibilă pe tura curentă, rulează extensia și pune Top 3 pe pauză
+        if want_book and ext_eligible:
+            self.is_analyzing = False
+            self._clear_top3_cache()
+            if want_top3:
+                self.top3_meta_lbl.config(
+                    text=f"⏸ Paused (Ext. Book: tura {cur_turn}/{max_turns})",
+                    fg="#22d3ee"
+                )
+                self._set_top3_message(
+                    f"Paused while Book Extension is active (up to turn {max_turns}).\nTop 3 resumes after turn {max_turns} or when Ext. Book is off.",
+                    "info_text"
+                )
+
+            current_fen = self.board.fen()
+            if (
+                self.book_ext_fen == current_fen
+                and self.book_ext_result is not None
+                and self.book_ext_result.get("moves")
+            ):
+                self._render_book_ext_result(self.book_ext_result, max_turns=max_turns)
+                if want_eval:
+                    ext_res = self.book_ext_result
+                    top_mv = ext_res["moves"][0]
+                    prof = self._get_rank_profile()
+                    style_tag = self._get_active_style_tag()
+                    self.current_eval_cp = top_mv["eval_cp"]
+                    self.current_eval_text = top_mv["eval_str"]
+                    self._draw_eval_bar()
+                    who = "White" if top_mv["eval_cp"] > 0.2 else ("Black" if top_mv["eval_cp"] < -0.2 else "Equal")
+                    depth_tag = f" | d{ext_res['depth']}" if ext_res["depth"] > 0 else ""
+                    self.eval_detail_lbl.config(
+                        text=f"Score: {top_mv['eval_str']} ({who}) [{prof['rank_short']}{style_tag}{depth_tag}, Ext. {cur_turn}/{max_turns}]",
+                        fg="#00ff66"
+                    )
+                self._draw_board()
+                return
+
+            if self.is_evaluating_verdict:
+                self.book_meta_lbl.config(
+                    text=f"⏳ Ext. Book ({cur_turn}/{max_turns}) | Verific mutarea...",
+                    fg="#fbbf24"
+                )
+                self._set_book_message(
+                    "Verific întâi mutarea jucată, apoi calculez extensia book...",
+                    "warn_text"
+                )
+                self._draw_board()
+                return
+
+            if self.book_ext_running and self.book_ext_fen == current_fen:
+                self._draw_board()
+                return
+
+            if run_engine or self.engine is not None:
+                self._draw_board()
+                self._request_book_ext_analysis()
+                return
+
+            self.book_meta_lbl.config(
+                text=f"⏳ Ext. Book ({cur_turn}/{max_turns}) | Pornire motor...",
+                fg="#fbbf24"
+            )
+            self._set_book_message(
+                "Rodent IV se conectează... extensia book va calcula automat.",
+                "warn_text"
+            )
+            self._draw_board()
+            return
+
+        # 3) Flux normal Top 3 / Eval
         current_fen = self.board.fen()
         has_cached_top3 = (
             want_top3
@@ -1852,6 +2363,7 @@ class ChessScreenApp:
         self._update_elo_labels()
         self._last_applied_elo = None
         self._clear_top3_cache()
+        self._clear_book_ext_cache()
         self.analysis_generation += 1
         self._sync_book_and_engine_state(run_engine=True)
 
@@ -1874,6 +2386,7 @@ class ChessScreenApp:
         self.chk_top3.config(text=f"Top 3 Moves + Arrows ({cap_sec:.1f}s)")
         self._update_elo_labels()
         self._clear_top3_cache()
+        self._clear_book_ext_cache()
         self.analysis_generation += 1
         self._sync_book_and_engine_state(run_engine=True)
 
@@ -2016,6 +2529,7 @@ class ChessScreenApp:
 
         self._update_elo_labels()
         self._clear_top3_cache()
+        self._clear_book_ext_cache()
         self.analysis_generation += 1
         self._sync_book_and_engine_state(run_engine=True)
 
@@ -2433,6 +2947,7 @@ class ChessScreenApp:
 
         if board_changed:
             self._clear_top3_cache()
+            self._clear_book_ext_cache()
 
         self._update_pgn_display()
         self._update_nav_buttons()
@@ -2440,7 +2955,7 @@ class ChessScreenApp:
         status_txt, status_col = self._format_sync_status_text()
         self.status_label.config(text=status_txt, fg=status_col)
 
-        self._sync_book_and_engine_state(run_engine=(board_changed or force_analysis))
+        self._sync_book_and_engine_state(run_engine=(board_changed or flip_changed or force_analysis))
 
     def _show_browser_connect_dialog(self):
         win = tk.Toplevel(self.root)
@@ -2728,6 +3243,7 @@ class ChessScreenApp:
         self._sync_preset_from_manual_sliders()
         self._update_elo_labels()
         self._clear_top3_cache()
+        self._clear_book_ext_cache()
         self.analysis_generation += 1
         self._sync_book_and_engine_state(run_engine=True)
 
@@ -3412,6 +3928,57 @@ class ChessScreenApp:
         )
         self.book_meta_lbl.pack(side=tk.TOP, fill="x")
 
+        book_ext_bar = tk.Frame(self.book_moves_frame, bg="#151b22")
+        book_ext_bar.pack(side=tk.TOP, fill="x", pady=(0, 1))
+
+        self.chk_book_ext = tk.Checkbutton(
+            book_ext_bar,
+            text="Ext. Book:",
+            variable=self.book_ext_enabled_var,
+            command=self._on_toggle_book_ext,
+            bg="#151b22",
+            fg="#22d3ee",
+            selectcolor="#1f2937",
+            activebackground="#151b22",
+            activeforeground="#67e8f9",
+            font=("Consolas", 8, "bold"),
+            padx=4,
+            pady=0,
+            cursor="hand2"
+        )
+        self.chk_book_ext.pack(side=tk.LEFT, padx=(4, 2))
+
+        self.book_ext_slider = tk.Scale(
+            book_ext_bar,
+            from_=1,
+            to=BOOK_EXT_MAX_SLIDER,
+            resolution=1,
+            orient=tk.HORIZONTAL,
+            variable=self.book_ext_turns_var,
+            command=self._on_book_ext_turns_changed,
+            bg="#151b22",
+            fg="#cbd5e1",
+            troughcolor="#26303d",
+            activebackground="#06b6d4",
+            highlightthickness=0,
+            showvalue=False,
+            sliderlength=14,
+            width=10,
+            cursor="hand2"
+        )
+        self.book_ext_slider.pack(side=tk.LEFT, fill="x", expand=True, padx=(2, 6), pady=1)
+
+        self.book_ext_turns_lbl = tk.Label(
+            book_ext_bar,
+            text=f"≤ tura {DEFAULT_BOOK_EXT_TURNS}",
+            bg="#151b22",
+            fg="#22d3ee",
+            font=("Consolas", 8, "bold"),
+            width=10,
+            anchor="e"
+        )
+        self.book_ext_turns_lbl.pack(side=tk.RIGHT, padx=(0, 8))
+
         book_body = tk.Frame(self.book_moves_frame, bg="#121212")
         book_body.pack(side=tk.TOP, fill="x", padx=6, pady=2)
         book_body.columnconfigure(0, weight=1)
@@ -3437,6 +4004,8 @@ class ChessScreenApp:
         self.book_text.tag_configure("book_row", foreground="#38bdf8", font=("Consolas", 8, "bold"))
         self.book_text.tag_configure("info_text", foreground="#6b7280", font=("Consolas", 8))
         self.book_text.tag_configure("warn_text", foreground="#fbbf24", font=("Consolas", 8))
+        self.book_text.tag_configure("ext_row", foreground=BOOK_EXT_ARROW_COLOR, font=("Consolas", 8, "bold"))
+        self.book_text.tag_configure("ext_info", foreground="#67e8f9", font=("Consolas", 8))
         self.book_text.grid(row=0, column=0, sticky="nsew")
 
         self.book_scroll = DarkAutoScrollbar(
@@ -3714,6 +4283,7 @@ class ChessScreenApp:
         self.selected_square = None
         self.legal_targets_for_selected = set()
         self._clear_top3_cache()
+        self._clear_book_ext_cache()
 
         self._update_pgn_display()
         self._update_nav_buttons()
@@ -3773,6 +4343,7 @@ class ChessScreenApp:
         self.selected_square = None
         self.legal_targets_for_selected = set()
         self._clear_top3_cache()
+        self._clear_book_ext_cache()
 
         self.view_ply = self.last_html_ply
         if self.match_moves:
@@ -4280,6 +4851,7 @@ class ChessScreenApp:
         self.analysis_generation += 1
         gen = self.analysis_generation
         self.is_analyzing = True
+        self._clear_book_ext_cache()
 
         board_snapshot = self.board.copy(stack=False)
         fen_snapshot = board_snapshot.fen()
@@ -4437,9 +5009,11 @@ class ChessScreenApp:
     # ================= BOARD DRAWING (COORDINATES + CHESSLY HIGHLIGHTS + ARROWS) =================
     def _toggle_flip(self):
         self.flipped = not self.flipped
+        self._clear_book_ext_cache()
         self._draw_board()
         if self.show_eval_var.get():
             self._draw_eval_bar()
+        self._sync_book_and_engine_state(run_engine=True)
 
     def _reset_game(self):
         self.analysis_generation += 1
@@ -4452,6 +5026,7 @@ class ChessScreenApp:
         self.selected_square = None
         self.legal_targets_for_selected = set()
         self._clear_top3_cache()
+        self._clear_book_ext_cache()
         self.known_san_sequence = []
         self.match_moves = []
         self.last_html_ply = 0
@@ -4551,6 +5126,27 @@ class ChessScreenApp:
                 else:
                     width = max(2.2, round(sq * 0.055))
                     arrow_shape = (round(sq * 0.15), round(sq * 0.18), round(sq * 0.09))
+
+                self._draw_single_arrow(mv, color, width, arrow_shape)
+            return
+
+        if self.show_book_var.get() and self._is_book_ext_display_active():
+            ext_moves = self.book_ext_result.get("moves", [])
+            for item in reversed(ext_moves):
+                mv = item["move"]
+                if mv not in self.board.legal_moves:
+                    continue
+                idx = max(0, item["rank"] - 1)
+                color = BOOK_EXT_ARROW_PALETTE[min(idx, len(BOOK_EXT_ARROW_PALETTE) - 1)]
+                if idx == 0:
+                    width = max(8, round(sq * 0.20))
+                    arrow_shape = (round(sq * 0.32), round(sq * 0.36), round(sq * 0.20))
+                elif idx == 1:
+                    width = max(5, round(sq * 0.13))
+                    arrow_shape = (round(sq * 0.24), round(sq * 0.27), round(sq * 0.14))
+                else:
+                    width = max(3.5, round(sq * 0.085))
+                    arrow_shape = (round(sq * 0.19), round(sq * 0.22), round(sq * 0.11))
 
                 self._draw_single_arrow(mv, color, width, arrow_shape)
             return
