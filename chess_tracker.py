@@ -825,6 +825,15 @@ class ChessScreenApp:
         self.show_book_var = tk.BooleanVar(value=True)
         self.show_top3_var = tk.BooleanVar(value=False)
 
+        # Extra visual overlays (move quality, enemy vision, attack/defense counters)
+        self.show_move_quality_var = tk.BooleanVar(value=False)
+        self.show_enemy_attacks_var = tk.BooleanVar(value=False)
+        self.show_piece_counts_var = tk.BooleanVar(value=False)
+        self.move_quality_cache = {}
+        self.last_move_quality = None
+        self.quality_gen = 0
+        self.quality_running_key = None
+
         self.board_size = 540
         self.controls_layout_mode = None
         self.top_bar_height_est = 66
@@ -2436,6 +2445,7 @@ class ChessScreenApp:
                 book_moves = self._get_book_moves_for_board(self.board)
 
         self.current_book_moves = book_moves
+        self._maybe_evaluate_last_move_quality()
 
         cur_turn = self.board.fullmove_number
         max_turns = self._get_book_ext_max_turns()
@@ -4150,6 +4160,55 @@ class ChessScreenApp:
         )
         self.eval_detail_lbl.pack(side=tk.TOP, fill="x", padx=34, pady=(0, 1))
 
+        # --- EXTRA VISUAL OVERLAYS (3 CHECKBOXES) ---
+        overlays_row = tk.Frame(right_frame, bg="#0a0a0a")
+        overlays_row.pack(side=tk.TOP, fill="x", padx=14, pady=(0, 2))
+
+        tk.Checkbutton(
+            overlays_row,
+            text="Calitate mutare",
+            variable=self.show_move_quality_var,
+            command=self._on_toggle_move_quality,
+            bg="#0a0a0a",
+            fg="#22d3ee",
+            selectcolor="#1f2937",
+            activebackground="#0a0a0a",
+            activeforeground="#67e8f9",
+            font=("Consolas", 8, "bold"),
+            cursor="hand2",
+            padx=2
+        ).pack(side=tk.LEFT)
+
+        tk.Checkbutton(
+            overlays_row,
+            text="Câmpuri inamice",
+            variable=self.show_enemy_attacks_var,
+            command=self._draw_board,
+            bg="#0a0a0a",
+            fg="#f87171",
+            selectcolor="#1f2937",
+            activebackground="#0a0a0a",
+            activeforeground="#fca5a5",
+            font=("Consolas", 8, "bold"),
+            cursor="hand2",
+            padx=4
+        ).pack(side=tk.LEFT)
+
+        tk.Checkbutton(
+            overlays_row,
+            text="Atac/Apărare",
+            variable=self.show_piece_counts_var,
+            command=self._draw_board,
+            bg="#0a0a0a",
+            fg="#fbbf24",
+            selectcolor="#1f2937",
+            activebackground="#0a0a0a",
+            activeforeground="#fde047",
+            font=("Consolas", 8, "bold"),
+            cursor="hand2",
+            padx=2
+        ).pack(side=tk.LEFT)
+
         # --- ANCHOR BOTTOM PANELS FIRST SO CHESSLY MESSAGE EXPANDS INTO ALL REMAINING SPACE ---
         pgn_box = tk.Frame(
             right_frame,
@@ -5585,6 +5644,294 @@ class ChessScreenApp:
             font=("Segoe UI", font_size, "bold")
         )
 
+    MOVE_QUALITY_STYLES = {
+        "pending":    ("⏳ ...",       "#334155", "#e2e8f0"),
+        "brilliant":  ("!! Brilliant", "#0891b2", "#ffffff"),
+        "great":      ("! Great",      "#2563eb", "#ffffff"),
+        "best":       ("★ Best",       "#16a34a", "#ffffff"),
+        "excellent":  ("✓ Excellent",  "#15803d", "#ffffff"),
+        "good":       ("Good",         "#65a30d", "#ffffff"),
+        "ok":         ("OK",           "#eab308", "#111827"),
+        "inaccuracy": ("?! Inacc.",    "#f59e0b", "#111827"),
+        "mistake":    ("? Mistake",    "#ea580c", "#ffffff"),
+        "blunder":    ("?? Blunder",   "#dc2626", "#ffffff"),
+        "book":       ("Book",         "#92400e", "#fef3c7"),
+    }
+
+    def _on_toggle_move_quality(self):
+        if self.show_move_quality_var.get():
+            if not self._ensure_engine_ready():
+                self.show_move_quality_var.set(False)
+                return
+            self._maybe_evaluate_last_move_quality()
+        else:
+            self.quality_gen += 1
+            self.quality_running_key = None
+            self.last_move_quality = None
+            self.last_move_quality_fen = None
+        self._draw_board()
+
+    @staticmethod
+    def _is_material_sacrifice(board_before, board_after, move):
+        vals = {
+            chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3,
+            chess.ROOK: 5, chess.QUEEN: 9, chess.KING: 0
+        }
+        moved = board_before.piece_at(move.from_square)
+        if not moved or moved.piece_type in (chess.PAWN, chess.KING):
+            return False
+        captured = board_before.piece_at(move.to_square)
+        cap_val = vals[captured.piece_type] if captured else (1 if board_before.is_en_passant(move) else 0)
+        moved_val = vals[moved.piece_type]
+        if moved_val <= cap_val:
+            return False
+
+        opp = not moved.color
+        atk_sqs = board_after.attackers(opp, move.to_square)
+        if not atk_sqs:
+            return False
+        legal_atks = [
+            s for s in atk_sqs
+            if any(
+                m.from_square == s and m.to_square == move.to_square
+                for m in board_after.legal_moves
+            )
+        ]
+        if not legal_atks:
+            return False
+        def_sqs = board_after.attackers(moved.color, move.to_square)
+        if not def_sqs:
+            return True
+        min_atk_val = min(vals[board_after.piece_at(s).piece_type] for s in legal_atks)
+        return min_atk_val < moved_val
+
+    def _maybe_evaluate_last_move_quality(self):
+        if not self.show_move_quality_var.get():
+            return
+        if len(self.board.move_stack) == 0:
+            self.quality_gen += 1
+            self.quality_running_key = None
+            self.last_move_quality = None
+            self.last_move_quality_fen = None
+            return
+
+        target_fen = self.board.fen()
+        board_before = self.board.copy(stack=True)
+        last_mv = board_before.pop()
+
+        if self.show_book_var.get():
+            try:
+                bm_before = self._get_book_moves_for_board(board_before)
+                if any(m[0] == last_mv for m in bm_before):
+                    self.quality_gen += 1
+                    self.quality_running_key = None
+                    self.last_move_quality = self.MOVE_QUALITY_STYLES["book"]
+                    self.last_move_quality_fen = target_fen
+                    return
+            except Exception:
+                pass
+
+        cache_key = (self._fen_key_4(board_before.fen()), last_mv.uci())
+        if cache_key in self.move_quality_cache:
+            self.quality_gen += 1
+            self.quality_running_key = None
+            self.last_move_quality = self.move_quality_cache[cache_key]
+            self.last_move_quality_fen = target_fen
+            return
+
+        # Indicator neutru legat de poziția curentă (nu mai rămâne badge-ul mutării anterioare)
+        self.last_move_quality = self.MOVE_QUALITY_STYLES["pending"]
+        self.last_move_quality_fen = target_fen
+
+        if self.is_evaluating_verdict or self.engine is None:
+            self.quality_gen += 1
+            self.quality_running_key = None
+            return
+
+        if self.quality_running_key == cache_key:
+            return
+
+        self.quality_gen += 1
+        q_gen = self.quality_gen
+        self.quality_running_key = cache_key
+
+        board_before_snap = board_before.copy(stack=False)
+        board_after_snap = self.board.copy(stack=False)
+
+        threading.Thread(
+            target=self._run_move_quality_worker,
+            args=(board_before_snap, board_after_snap, last_mv, cache_key, target_fen, q_gen),
+            daemon=True
+        ).start()
+
+    def _run_move_quality_worker(self, board_before, board_after, played_move, cache_key, target_fen, q_gen):
+        badge = None
+        should_finish = False
+        if not board_before.is_valid() or not board_after.is_valid():
+            self.root.after(0, lambda: self._finish_move_quality(q_gen, cache_key, target_fen, None))
+            return
+
+        mover_is_white = (board_before.turn == chess.WHITE)
+        with self.engine_lock:
+            if self.engine is None or self.quality_gen != q_gen:
+                should_finish = (self.quality_gen == q_gen)
+            else:
+                should_finish = True
+                try:
+                    self._apply_rodent_difficulty_locked(force_max=True)
+                    has_mpv = "MultiPV" in self.engine.options
+                    legal_cnt = board_before.legal_moves.count()
+
+                    if has_mpv and legal_cnt >= 2:
+                        infos = self.engine.analyse(board_before, chess.engine.Limit(time=0.35), multipv=2)
+                        if isinstance(infos, dict):
+                            infos = [infos]
+                        else:
+                            infos = sorted(infos, key=lambda d: d.get("multipv", 1))
+                    else:
+                        info_single = self.engine.analyse(board_before, chess.engine.Limit(time=0.35))
+                        infos = [info_single] if isinstance(info_single, dict) else list(info_single)
+
+                    if self.quality_gen == q_gen and infos and "score" in infos[0]:
+                        info_best = infos[0]
+                        best_pv = info_best.get("pv", [])
+                        best_move = best_pv[0] if best_pv else None
+                        cp_before = info_best["score"].pov(mover_is_white).score(mate_score=10000) / 100.0
+                        cp_second = None
+                        if len(infos) >= 2 and "score" in infos[1]:
+                            cp_second = infos[1]["score"].pov(mover_is_white).score(mate_score=10000) / 100.0
+
+                        is_top = (best_move == played_move)
+
+                        if board_after.is_checkmate():
+                            cp_after = 100.0
+                        elif board_after.is_stalemate() or board_after.is_insufficient_material():
+                            cp_after = 0.0
+                        elif is_top:
+                            cp_after = cp_before
+                        else:
+                            info_after = self.engine.analyse(board_after, chess.engine.Limit(time=0.30))
+                            if self.quality_gen == q_gen and info_after and "score" in info_after:
+                                cp_after = info_after["score"].pov(mover_is_white).score(mate_score=10000) / 100.0
+                            else:
+                                cp_after = None
+
+                        if cp_after is not None and self.quality_gen == q_gen:
+                            loss = max(0.0, cp_before - cp_after)
+                            is_sac = self._is_material_sacrifice(board_before, board_after, played_move)
+                            is_only_good = (
+                                cp_second is not None
+                                and (cp_before - cp_second) >= 1.50
+                                and cp_after >= -1.0
+                            )
+
+                            if is_sac and (is_top or loss <= 0.25) and cp_after >= -1.0 and cp_before <= 6.0 and legal_cnt >= 2:
+                                key = "brilliant"
+                            elif is_top and is_only_good and legal_cnt >= 2:
+                                key = "great"
+                            elif is_top or loss <= 0.15:
+                                key = "best"
+                            elif loss <= 0.35:
+                                key = "excellent"
+                            elif loss <= 0.75:
+                                key = "good"
+                            elif loss <= 1.15:
+                                key = "ok"
+                            elif loss <= 1.50:
+                                key = "inaccuracy"
+                            elif loss <= 3.00:
+                                key = "mistake"
+                            else:
+                                key = "blunder"
+
+                            badge = self.MOVE_QUALITY_STYLES[key]
+                except Exception:
+                    self._restart_engine_locked()
+                    badge = None
+
+        if should_finish:
+            self.root.after(0, lambda: self._finish_move_quality(q_gen, cache_key, target_fen, badge))
+
+    def _finish_move_quality(self, q_gen, cache_key, target_fen, badge):
+        if badge is not None:
+            self.move_quality_cache[cache_key] = badge
+        if self.quality_gen != q_gen:
+            return
+        self.quality_running_key = None
+        if not self.show_move_quality_var.get() or self.board.fen() != target_fen:
+            return
+        self.last_move_quality = badge
+        self.last_move_quality_fen = target_fen if badge is not None else None
+        self._draw_board()
+
+    def _draw_move_quality_badge(self, sq_size, last_move):
+        if not self.show_move_quality_var.get() or not last_move or not self.last_move_quality:
+            return
+        if getattr(self, "last_move_quality_fen", None) != self.board.fen():
+            return
+        text, bg_col, fg_col = self.last_move_quality
+        cx, cy = self._square_center_px(last_move.to_square, sq_size)
+        font_size = max(6, int(sq_size * 0.115))
+        bh = max(14, int(sq_size * 0.22))
+        bw = max(int(sq_size * 0.44), int(len(text) * font_size * 0.68 + 10))
+
+        bx1 = cx - bw / 2.0
+        bx2 = cx + bw / 2.0
+        if bx1 < 2:
+            bx2 += (2 - bx1)
+            bx1 = 2
+        if bx2 > self.board_size - 2:
+            bx1 -= (bx2 - (self.board_size - 2))
+            bx2 = self.board_size - 2
+
+        by1 = max(2, cy - sq_size * 0.48)
+        by2 = by1 + bh
+
+        self.canvas.create_rectangle(bx1, by1, bx2, by2, fill=bg_col, outline="#0f172a", width=1.4)
+        self.canvas.create_text(
+            (bx1 + bx2) / 2.0, (by1 + by2) / 2.0,
+            text=text, fill=fg_col,
+            font=("Segoe UI", font_size, "bold")
+        )
+
+    def _draw_piece_counters(self, sq_size):
+        if not self.show_piece_counts_var.get():
+            return
+        font_size = max(6, int(sq_size * 0.125))
+        bh = max(13, int(sq_size * 0.21))
+
+        for sq in chess.SQUARES:
+            piece = self.board.piece_at(sq)
+            if not piece:
+                continue
+            atk = len(self.board.attackers(not piece.color, sq))
+            dfn = len(self.board.attackers(piece.color, sq))
+            txt = f"{atk}/{dfn}"
+            is_danger = (atk > dfn)
+            bg_col = "#dc2626" if is_danger else "#111827"
+            border_col = "#fecaca" if is_danger else "#475569"
+            fg_col = "#ffffff" if is_danger else "#f1f5f9"
+
+            file_idx = chess.square_file(sq)
+            rank_idx = chess.square_rank(sq)
+            col = 7 - file_idx if self.flipped else file_idx
+            row = rank_idx if self.flipped else 7 - rank_idx
+            x1 = col * sq_size
+            y2 = (row + 1) * sq_size
+
+            bw = max(int(sq_size * 0.34), int(len(txt) * font_size * 0.72 + 6))
+            bx1 = x1 + 2
+            by2 = y2 - 2
+            by1 = by2 - bh
+            bx2 = bx1 + bw
+
+            self.canvas.create_rectangle(bx1, by1, bx2, by2, fill=bg_col, outline=border_col, width=1)
+            self.canvas.create_text(
+                (bx1 + bx2) / 2.0, (by1 + by2) / 2.0,
+                text=txt, fill=fg_col,
+                font=("Consolas", font_size, "bold")
+            )
+
     def _draw_board(self):
         self.canvas.delete("all")
         sq_size = self.board_size / 8.0
@@ -5606,6 +5953,13 @@ class ChessScreenApp:
                 except Exception:
                     pass
 
+        enemy_seen_set = set()
+        if self.show_enemy_attacks_var.get():
+            enemy_color = not self._get_player_color()
+            for sq_i in chess.SQUARES:
+                if self.board.is_attacked_by(enemy_color, sq_i):
+                    enemy_seen_set.add(sq_i)
+
         for r in range(8):
             for c in range(8):
                 file_idx = 7 - c if self.flipped else c
@@ -5615,12 +5969,22 @@ class ChessScreenApp:
                 is_light = (file_idx + rank_idx) % 2 != 0
                 color = "#f0d9b5" if is_light else "#b58863"
 
+                is_enemy_seen = sq in enemy_seen_set
+                has_special_fill = (
+                    sq in last_squares
+                    or sq in opp_hl_set
+                    or sq in threat_hl_set
+                    or sq == self.selected_square
+                )
+
                 if sq in last_squares:
                     color = "#f6f669" if is_light else "#baca2b"
                 if sq in opp_hl_set:
                     color = "#86efac" if is_light else "#22c55e"
                 if sq in threat_hl_set:
                     color = "#fca5a5" if is_light else "#ef4444"
+                if is_enemy_seen and not has_special_fill:
+                    color = "#f8bcb3" if is_light else "#ba6c62"
                 if sq == self.selected_square:
                     color = "#3b82f6"
 
@@ -5630,6 +5994,14 @@ class ChessScreenApp:
                 y2 = y1 + sq_size
 
                 self.canvas.create_rectangle(x1, y1, x2, y2, fill=color, outline="")
+
+                if is_enemy_seen and has_special_fill:
+                    bw = 3
+                    pad = bw / 2.0
+                    self.canvas.create_rectangle(
+                        x1 + pad, y1 + pad, x2 - pad, y2 - pad,
+                        fill="", outline="#c94b43", width=bw
+                    )
 
                 if sq in self.legal_targets_for_selected:
                     cx = (x1 + x2) / 2
@@ -5647,12 +6019,16 @@ class ChessScreenApp:
                             fill="#2563eb", outline=""
                         )
 
+                coord_fill = "#735339" if is_light else "#f0d9b5"
+                if is_enemy_seen and not has_special_fill:
+                    coord_fill = "#7a3430" if is_light else "#fde8e4"
+
                 if c == 0:
                     self.canvas.create_text(
                         x1 + 5, y1 + 8,
                         text=str(rank_idx + 1),
                         font=("Consolas", 8, "bold"),
-                        fill="#735339" if is_light else "#f0d9b5",
+                        fill=coord_fill,
                         anchor="nw"
                     )
                 if r == 7:
@@ -5660,7 +6036,7 @@ class ChessScreenApp:
                         x2 - 5, y2 - 4,
                         text=chr(ord('a') + file_idx),
                         font=("Consolas", 8, "bold"),
-                        fill="#735339" if is_light else "#f0d9b5",
+                        fill=coord_fill,
                         anchor="se"
                     )
 
@@ -5687,6 +6063,8 @@ class ChessScreenApp:
         self._draw_book_arrows(sq_size)
         self._draw_book_ext_arrows(sq_size)
         self._draw_top3_arrows(sq_size)
+        self._draw_piece_counters(sq_size)
+        self._draw_move_quality_badge(sq_size, last_move)
 
     def _draw_chessly_annotation_arrows(self, sq_size):
         if not self.show_book_var.get():
