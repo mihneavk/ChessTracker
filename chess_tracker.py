@@ -5984,7 +5984,7 @@ class ChessScreenApp:
                 if sq in threat_hl_set:
                     color = "#fca5a5" if is_light else "#ef4444"
                 if is_enemy_seen and not has_special_fill:
-                    color = "#f8bcb3" if is_light else "#ba6c62"
+                    color = "#ff7878" if is_light else "#be2828"
                 if sq == self.selected_square:
                     color = "#3b82f6"
 
@@ -5995,12 +5995,13 @@ class ChessScreenApp:
 
                 self.canvas.create_rectangle(x1, y1, x2, y2, fill=color, outline="")
 
-                if is_enemy_seen and has_special_fill:
-                    bw = 3
+                if is_enemy_seen:
+                    bw = 3 if has_special_fill else 2
+                    b_col = "#dc2626" if has_special_fill else "#7f1d1d"
                     pad = bw / 2.0
                     self.canvas.create_rectangle(
                         x1 + pad, y1 + pad, x2 - pad, y2 - pad,
-                        fill="", outline="#c94b43", width=bw
+                        fill="", outline=b_col, width=bw
                     )
 
                 if sq in self.legal_targets_for_selected:
@@ -6021,7 +6022,7 @@ class ChessScreenApp:
 
                 coord_fill = "#735339" if is_light else "#f0d9b5"
                 if is_enemy_seen and not has_special_fill:
-                    coord_fill = "#7a3430" if is_light else "#fde8e4"
+                    coord_fill = "#450a0a" if is_light else "#fef2f2"
 
                 if c == 0:
                     self.canvas.create_text(
